@@ -132,9 +132,9 @@ namespace QuackTail
                 int filesOpened = 0;
                 for (int i = 1; i < args.Length; ++i)
                 {
-                    if (args[1].EndsWith(".xml", StringComparison.CurrentCultureIgnoreCase))
+                    if (args[i].EndsWith(".xml", StringComparison.CurrentCultureIgnoreCase))
                     {
-                        if (LoadSession(args[1]))
+                        if (LoadSession(args[i]))
                             ++filesOpened;
                     }
                     else
@@ -1029,16 +1029,27 @@ namespace QuackTail
             if (string.IsNullOrEmpty(filepath))
                 return;
 
-            XmlSerializer serializer = new XmlSerializer(typeof(TailConfig));
+            // Write to a temporary file first and then swap it in, so a failed save never leaves a truncated session file
+            string temporaryFilePath = null;
             try
             {
-                using (XmlTextWriter writer = new XmlTextWriter(filepath, Encoding.UTF8))
+                string directory = Path.GetDirectoryName(Path.GetFullPath(filepath));
+                temporaryFilePath = Path.Combine(directory, Path.GetFileName(filepath) + "_" + Guid.NewGuid().ToString("N") + ".tmp");
+                XmlSerializer serializer = new XmlSerializer(typeof(TailConfig));
+                using (XmlTextWriter writer = new XmlTextWriter(temporaryFilePath, Encoding.UTF8))
                 {
                     writer.Formatting = Formatting.Indented;
                     XmlSerializerNamespaces xmlnsEmpty = new XmlSerializerNamespaces();
                     xmlnsEmpty.Add("", "");
                     serializer.Serialize(writer, tailConfig, xmlnsEmpty);
+                    writer.Flush();
                 }
+
+                if (File.Exists(filepath))
+                    File.Replace(temporaryFilePath, filepath, null);
+                else
+                    File.Move(temporaryFilePath, filepath);
+                temporaryFilePath = null;
 
                 _defaultTailConfig = null;
             }
@@ -1052,6 +1063,20 @@ namespace QuackTail
                 }
                 MessageBox.Show(this, "Failed to save session xml file, please ensure it is valid location:\n\n   " + filepath + "\n\n" + errorMsg, "", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
+            finally
+            {
+                if (!string.IsNullOrEmpty(temporaryFilePath) && File.Exists(temporaryFilePath))
+                {
+                    try
+                    {
+                        File.Delete(temporaryFilePath);
+                    }
+                    catch (Exception ex)
+                    {
+                        System.Diagnostics.Debug.WriteLine("Failed to remove temporary session file: " + ex.Message);
+                    }
+                }
+            }
         }
 
         private TailConfig LoadSessionFile(string filepath)
@@ -1063,8 +1088,9 @@ namespace QuackTail
                 XmlSerializer serializer = new XmlSerializer(typeof(TailConfig));
                 using (XmlTextReader reader = new XmlTextReader(filepath))
                 {
-                    _currenTailConfig = new Uri(reader.BaseURI).LocalPath;
                     tailConfig = serializer.Deserialize(reader) as TailConfig;
+                    // Only becomes the current session once the file has been read successfully
+                    _currenTailConfig = new Uri(reader.BaseURI).LocalPath;
                 }
                 return tailConfig;
             }
@@ -1265,7 +1291,8 @@ namespace QuackTail
             {
                 foreach (Form childForm in MdiChildren)
                     childForm.WindowState = FormWindowState.Minimized;
-                _MDITabControl.SelectedIndex = tailConfig.SelectedTab;
+                // Tabs that failed to load are gone, so the saved index can be out of range
+                _MDITabControl.SelectedIndex = Math.Max(0, Math.Min(tailConfig.SelectedTab, _MDITabControl.TabPages.Count - 1));
                 _MDITabControl.Visible = true;
                 (_MDITabControl.SelectedTab.Tag as Form).WindowState = FormWindowState.Maximized;
             }
