@@ -42,6 +42,7 @@ namespace QuackTail
         private QuackTailStorage _storage;
         // Records the reason for the most recent session load failure, for the multi-select summary and logging.
         private string _lastSessionLoadErrorReason = null;
+        private bool _sessionRestoreFailed = false;
         /// <summary>Tracks tabs with "unread changes", used to draw the red dot indicator.</summary>
         private HashSet<TabPage> _changedTabPages = new HashSet<TabPage>();
 
@@ -155,7 +156,8 @@ namespace QuackTail
                 }
                 catch
                 {
-                    // Ignore load errors and continue starting normally
+                    // Ignore load errors and continue starting normally, but keep the saved session intact on exit
+                    _sessionRestoreFailed = true;
                 }
             }
         }
@@ -1203,9 +1205,10 @@ namespace QuackTail
         private void SaveSessionToDb()
         {
             TailConfig tailConfig = BuildCurrentTailConfig();
-            if (tailConfig == null || tailConfig.TailFiles.Count == 0)
+            if (tailConfig == null)
                 return;
 
+            // Save even when no tabs are open, so closing the last tab removes it from the restored session.
             _storage?.SaveDefaultSession(tailConfig);
         }
 
@@ -1266,6 +1269,9 @@ namespace QuackTail
             UpdateTitle();
 
             List<string> eventLogFiles = EventLogForm.GetEventLogFiles();
+            int skippedFiles = SessionRestore.RemoveUnavailableFiles(tailConfig, configBasePath, eventLogFiles);
+            if (skippedFiles > 0)
+                AppLog.AppendDaily(AppLog.LevelInfo, string.Format("Skipped {0} missing file(s) while restoring session", skippedFiles));
             Application.DoEvents();
 
             foreach (TailFileConfig tailFile in tailConfig.TailFiles)
@@ -1699,17 +1705,7 @@ namespace QuackTail
                 // Automatically save the current session to xQuackTail.db (no longer written to XML)
                 try
                 {
-                    bool hasOpenFiles = false;
-                    foreach (Form childForm in Application.OpenForms)
-                    {
-                        ITailForm tailForm = childForm as ITailForm;
-                        if (tailForm != null)
-                        {
-                            hasOpenFiles = true;
-                            break;
-                        }
-                    }
-                    if (hasOpenFiles)
+                    if (!_sessionRestoreFailed)
                         SaveSessionToDb();
                 }
                 catch
