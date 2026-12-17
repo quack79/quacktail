@@ -1,0 +1,4 @@
+/target
+/logs
+*.png
+!docs/**/*.png

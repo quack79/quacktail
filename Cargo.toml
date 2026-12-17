@@ -1,0 +1,26 @@
+[package]
+name = "quacktail-rs"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+description = "QuackTail prototype: log tail viewer in Rust + egui"
+publish = false
+
+[dependencies]
+eframe = { version = "0.36", default-features = false, features = [
+    "default_fonts",
+    "glow",
+    "persistence",
+    "x11",
+    "wayland",
+] }
+encoding_rs = "0.8"
+flate2 = "1"
+memchr = "2"
+notify = "9"
+regex = "1"
+rfd = "0.18"
+same-file = "1"
+
+[profile.release]
+strip = "debuginfo"
