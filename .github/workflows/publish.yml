@@ -20,50 +20,31 @@ jobs:
         with:
           ref: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref }}
 
-      - name: Set up MSBuild
-        uses: microsoft/setup-msbuild@v2
+      - name: Set up .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
 
       - name: Restore NuGet packages
-        run: dotnet restore QuackTail.sln
+        run: dotnet restore src/QuackTail.csproj -r win-x64
         shell: pwsh
 
-      - name: Build QuackTail (portable x64)
-        run: msbuild src\QuackTail.csproj '/p:Configuration=Release;PlatformTarget=x64' '/t:Clean;Rebuild'
-        shell: pwsh
-
-      - name: Locate x64 build output directory
-        id: outdir
+      - name: Publish QuackTail (win-x64, framework-dependent)
         run: |
-          $candidates = @(
-            '.temp\bin\Release\net8.0-windows',
-            '.temp\bin\x64\Release\net8.0-windows'
-          )
-          $outDir = $null
-          foreach ($d in $candidates) {
-            if (Test-Path (Join-Path $d 'QuackTail.exe')) {
-              $outDir = $d
-              break
-            }
-          }
-          if (-not $outDir) {
-            Write-Host "QuackTail.exe not found; checked: $($candidates -join ', ')"
-            Get-ChildItem -Path .temp\bin -Recurse -Filter 'QuackTail.exe' -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "Found: $($_.FullName)" }
-            exit 1
-          }
-          "OUTDIR=$outDir" | Out-File -Append -FilePath $env:GITHUB_ENV -Encoding utf8
-          echo "path=$outDir" >> $env:GITHUB_OUTPUT
+          if (Test-Path publish) { Remove-Item publish -Recurse -Force }
+          dotnet publish src/QuackTail.csproj -c Release -r win-x64 --self-contained false --no-restore -p:DebugType=none -p:DebugSymbols=false -o publish
         shell: pwsh
 
       - name: Package release artifacts and source
         run: |
           $tag = if ($env:INPUT_TAG) { $env:INPUT_TAG } elseif ($env:GITHUB_REF -match 'refs/tags/(.+)') { $Matches[1] } else { $null }
           $version = if ($tag -match '^v(.+)$') { $Matches[1] } else { (Get-Date -Format 'yyyy.MM.dd.HHmm') }
-          if (-not $env:OUTDIR -or -not (Test-Path (Join-Path $env:OUTDIR 'QuackTail.exe'))) {
-            Write-Error "OUTDIR is not set or invalid (QuackTail.exe missing); check the previous step 'Locate x64 build output directory'"
+          if (-not (Test-Path (Join-Path 'publish' 'QuackTail.exe'))) {
+            Write-Error "publish/QuackTail.exe is missing; check the previous step 'Publish QuackTail (win-x64, framework-dependent)'"
             exit 1
           }
-          New-Item -ItemType Directory -Force -Path publish
-          Copy-Item $env:OUTDIR\* publish\ -Recurse -Force
+          Copy-Item -LiteralPath 'LICENSE' -Destination (Join-Path 'publish' 'LICENSE') -Force
+          Copy-Item -LiteralPath 'README.md' -Destination (Join-Path 'publish' 'README.md') -Force
           Compress-Archive -Path publish\* -DestinationPath "QuackTail-$version-portable-x64.zip" -Force
           git archive -o "QuackTail-$version-src.zip" HEAD
           "VERSION=$version" | Out-File -Append -FilePath $env:GITHUB_ENV -Encoding utf8
