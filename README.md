@@ -104,7 +104,7 @@ probe using `LogFile` / `search` directly.
 | Open 1 GB file (lazy) | preview (last 200 lines) in **9.6–10.9 ms**; first frame 150–167 ms after process start |
 | Full 10M-line index, cold cache on this volume | completes at **t = 26.6 s** in the background; window shows the tail immediately, status bar shows progress (9% → 72% → 100%), UI work 0.15–0.30 ms/frame meanwhile |
 | Full 10M-line index, warm page cache | 218–238 ms (`LogFile::open` probe; synchronous) |
-| Memory with 1 GB / 10M-line log open | RSS **67–78 MB** across the session (≈2–6 MB over the empty-window allocator/RSS churn; index itself 78 KB + ≤2 decoded blocks) |
+| Memory with 1 GB / 10M-line log open | RSS **67–78 MB** across the session; the empty-window baseline is already 72 MB RSS (64 MB `phys_footprint`), so the engine itself adds only a few MB (78 KB index + ≤2 decoded blocks) |
 | Follow at 1000 lines/s (25 s, 25,000 appended) | view pinned to the newest line; line count matches `wc -l` (25,400); 5.3–6.6% CPU of one core (10 Hz poll repaint); RSS 79–88 MB with 3 tabs open |
 | Scrolling / jumping 10M rows | UI work avg **0.28–0.55 ms/frame**, max 5–7 ms (frame that decodes a new 1024-line block); 1000× visible-window fetch = 1.28 ms (1.3 µs each); jump to line 5,000,000 lands correctly |
 | Search hit near the viewport | 0.16–0.18 ms in the engine probe ("ERROR": line 4 from top, line 9,999,963 from end) |
