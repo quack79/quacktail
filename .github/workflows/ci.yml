@@ -1,0 +1,43 @@
+# Build and run the unit tests on every push and pull request
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v4
+
+      - name: Set up .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Restore NuGet packages
+        run: dotnet restore QuackTail.sln
+        shell: pwsh
+
+      - name: Build QuackTail (Release)
+        run: dotnet build QuackTail.sln -c Release --no-restore
+        shell: pwsh
+
+      - name: Run unit tests
+        run: dotnet test QuackTail.sln -c Release --no-build --logger "trx;LogFileName=results.trx" --results-directory TestResults
+        shell: pwsh
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-results
+          path: TestResults/**/*.trx
+          if-no-files-found: warn
