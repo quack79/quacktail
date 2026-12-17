@@ -20,7 +20,6 @@
 
   <ItemGroup>
     <ProjectReference Include="..\..\src\QuackTail.csproj" />
-    <ProjectReference Include="..\..\plugins\LongMaidDisplayPlugin\LongMaidDisplayPlugin.csproj" />
   </ItemGroup>
 
 </Project>

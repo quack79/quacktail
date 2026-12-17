@@ -11,7 +11,7 @@ public class TailFileConfigPluginTests
         // Verify the plugin enable order is correctly saved to and restored from XML
         var config = new TailFileConfig
         {
-            EnabledDisplayPlugins = new List<string> { "DragonMaid", "Example Plugin B" }
+            EnabledDisplayPlugins = new List<string> { "Example Plugin A", "Example Plugin B" }
         };
 
         var serializer = new XmlSerializer(typeof(TailFileConfig));
@@ -24,7 +24,7 @@ public class TailFileConfigPluginTests
 
         Assert.NotNull(restored.EnabledDisplayPlugins);
         Assert.Equal(2, restored.EnabledDisplayPlugins.Count);
-        Assert.Equal("DragonMaid", restored.EnabledDisplayPlugins[0]);
+        Assert.Equal("Example Plugin A", restored.EnabledDisplayPlugins[0]);
         Assert.Equal("Example Plugin B", restored.EnabledDisplayPlugins[1]);
     }
 }

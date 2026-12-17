@@ -1,4 +1,4 @@
-# Purpose: build the main program and plugin; Debug by default, Release when --release is passed
+# Purpose: build the main program; Debug by default, Release when --release is passed
 
 # Parameters
 param(
@@ -20,7 +20,6 @@ trap {
 $config = if ($Release) { "Release" } else { "Debug" }
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $mainOutDir = Join-Path $repoRoot ".run"
-$pluginOutDir = Join-Path $repoRoot ".run\config\plugins\DragonMaid"
 # Pin the target runtime to Windows x64
 $runtimeIdentifier = "win-x64"
 # Shared Windows resource directories inside packages
@@ -42,45 +41,22 @@ function Remove-NonWinX64Runtimes {
     }
 }
 
-# Final cleanup of both the main and plugin directories
+# Final cleanup of the output directory
 function Normalize-RuntimesForWinX64 {
-    foreach ($dir in @($mainOutDir, $pluginOutDir)) {
-        Remove-NonWinX64Runtimes -TargetDir $dir
-    }
+    Remove-NonWinX64Runtimes -TargetDir $mainOutDir
 }
 
-# Remove main program and unrelated artifacts from the plugin directory
-function Keep-OnlyPluginArtifacts {
-    $keepFileNames = @(
-        "LongMaidDisplayPlugin.dll",
-        "LongMaidDisplayPlugin.pdb",
-        "LongMaidDisplayPlugin.deps.json",
-        "s_skill.json"
-    )
-    if (-not (Test-Path -LiteralPath $pluginOutDir)) { return }
-    Get-ChildItem -LiteralPath $pluginOutDir -Force -ErrorAction SilentlyContinue | ForEach-Object {
-        if ($_.PSIsContainer) {
-            Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction Stop
-        } elseif (-not ($keepFileNames -contains $_.Name)) {
-            Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Stop
-        }
-    }
-}
-
-# Make sure the main program and plugin output directories exist
-foreach ($dir in @($mainOutDir, $pluginOutDir)) {
-    if (-not (Test-Path -LiteralPath $dir)) {
-        New-Item -ItemType Directory -Path $dir -Force | Out-Null
-    }
+# Make sure the output directory exists
+if (-not (Test-Path -LiteralPath $mainOutDir)) {
+    New-Item -ItemType Directory -Path $mainOutDir -Force | Out-Null
 }
 $buildProjects = @(
-    @{ Name = "main program"; Path = (Join-Path $repoRoot "src\QuackTail.csproj"); OutDir = $mainOutDir; ExtraArgs = @("/property:OutDir=$mainOutDir\", "/property:RuntimeIdentifier=$runtimeIdentifier", "/property:PlatformTarget=x64") },
-    @{ Name = "DragonMaid plugin"; Path = (Join-Path $repoRoot "plugins\LongMaidDisplayPlugin\LongMaidDisplayPlugin.csproj"); OutDir = $pluginOutDir; ExtraArgs = @("/property:OutDir=$pluginOutDir\", "/property:RuntimeIdentifier=$runtimeIdentifier", "/property:PlatformTarget=x64") }
+    @{ Name = "main program"; Path = (Join-Path $repoRoot "src\QuackTail.csproj"); OutDir = $mainOutDir; ExtraArgs = @("/property:OutDir=$mainOutDir\", "/property:RuntimeIdentifier=$runtimeIdentifier", "/property:PlatformTarget=x64") }
 )
 
 Write-Host "Build configuration: $config" -ForegroundColor Cyan
 
-# Build the main program, then the plugin
+# Build the main program
 foreach ($item in $buildProjects) {
     if (-not (Test-Path -LiteralPath $item.Path)) {
         throw "Build failed: project file not found ($($item.Name))`nPath: $($item.Path)"
@@ -96,7 +72,5 @@ foreach ($item in $buildProjects) {
 
 # Remove runtime assets for unrelated platforms (final state)
 Normalize-RuntimesForWinX64
-# Keep only plugin artifacts in the plugin directory
-Keep-OnlyPluginArtifacts
 
 Write-Host "Build complete." -ForegroundColor Green

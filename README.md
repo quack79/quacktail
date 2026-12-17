@@ -21,11 +21,10 @@ For development, first run `.\script\init_dev.ps1` to initialize `.run` and run 
 
 ## Build
 
-- A plain `dotnet build` (without an explicit `OutDir`) puts the intermediate files and default output of the main program, the test project and the `LongMaidDisplayPlugin` plugin project under `.temp/`.
-- `.\script\build.ps1`: builds the main program and then the `LongMaidDisplayPlugin` plugin in `Debug` configuration; `QuackTail.exe` goes to `.run\` and the plugin DLL to `.run\config\plugins\DragonMaid\`.
-- `.\script\build.ps1 --release`: builds the main program and then the plugin in `Release` configuration; `QuackTail.exe` goes to `.run\` and the plugin DLL to `.run\config\plugins\DragonMaid\`.
+- A plain `dotnet build` (without an explicit `OutDir`) puts the intermediate files and default output of the main program and the test project under `.temp/`.
+- `.\script\build.ps1`: builds the main program in `Debug` configuration; `QuackTail.exe` goes to `.run\`.
+- `.\script\build.ps1 --release`: builds the main program in `Release` configuration; `QuackTail.exe` goes to `.run\`.
 - The target runtime is fixed to `win-x64`; after the build, directories under `.run\**\runtimes\` other than `win` and `win-x64` are removed.
-- The plugin directory is cleaned after the build, keeping only `LongMaidDisplayPlugin.*` and `s_skill.json`; main program artifacts such as `QuackTail.*` are not kept.
 
 Run/debug: the working directory should be `.run/` (`0run.ps1` is already set up this way). Logs are written to `.run/log/`: `YYYY-MM-DD.log` (leveled line format) and `YYYY-MM-DD_crash.log` (unhandled exceptions etc.).
 
@@ -118,18 +117,6 @@ Without `REPO_TOKEN`, the tag is still created and pushed with `GITHUB_TOKEN`, b
 - When a block plugin is ordered first and successfully `Handled`, later single-line plugins do not process that input.
 - When a block plugin returns multi-line text with the same number of lines as the input block, the host fills the display back line by line by raw line number, keeping a one-to-one "raw log line ↔ processed line" mapping.
 - Plugins that don't implement the block extraction interface keep their original single-line behavior and are unaffected.
-
-### Example plugin: DragonMaid
-
-- Plugin directory: `config/plugins/DragonMaid/`
-- Config files:
-  - `s_skill.json`: reads `s_skill[*][0]=skill ID`, `s_skill[*][1]=skill name`
-  - `s_battle_power.json` (optional): reads `s_battle_power[*][0]=key`, `s_battle_power[*][5]=name`
-- Processing rules:
-  - Single line: when `skills: <number>`, `passive_skill: <number>` or `aura_skills: <number>` matches and a mapping exists, it is shown as `key: <number> <skill name>`; unknown IDs (e.g. `passive_skill: 0`) are left as is.
-  - Single-line list: when `skill: [<number>,<number>,...]` or `"skills": [<number>,<number>,...]` matches, the list is expanded item by item; known IDs are shown as `<number> <skill name>` and unknown IDs are left as is (e.g. `"skills": [2001 NameA,3002,4001 NameB]`).
-  - Multi-line list: when a `"skills": [` (or `skills: [`) start is matched and collected up to `]`, each pure-number entry is expanded line by line to `<number> <skill name>`, keeping the original indentation and commas.
-  - Multi-line block: when an `attr_data=effects {` start is matched and a contiguous `effects` structure block is collected, `key: <number>` is expanded to `key: <number> <name>` (e.g. `key: 1 HP`).
 
 # Wildcard File Monitor MVP
 - This repo includes an MVP for a wildcard-based file monitor (WinForms) to watch a single directory non-recursively, using * and ? patterns, with dynamic discovery and tailed-file management.

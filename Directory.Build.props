@@ -9,9 +9,4 @@
     <BaseOutputPath>$(MSBuildThisFileDirectory).temp\bin\QuackTail.Tests\</BaseOutputPath>
     <BaseIntermediateOutputPath>$(MSBuildThisFileDirectory).temp\obj\QuackTail.Tests\</BaseIntermediateOutputPath>
   </PropertyGroup>
-  <!-- Put the plugin project's intermediate build output under .temp -->
-  <PropertyGroup Condition="'$(MSBuildProjectName)' == 'LongMaidDisplayPlugin'">
-    <BaseOutputPath>$(MSBuildThisFileDirectory).temp\bin\LongMaidDisplayPlugin\</BaseOutputPath>
-    <BaseIntermediateOutputPath>$(MSBuildThisFileDirectory).temp\obj\LongMaidDisplayPlugin\</BaseIntermediateOutputPath>
-  </PropertyGroup>
 </Project>
