@@ -313,7 +313,7 @@ namespace QuackTail
             OpenFileDialog fileDialog = new OpenFileDialog();
             fileDialog.Multiselect = true;
             fileDialog.Title = "Open Log File";
-            fileDialog.Filter = "Text Files|*.txt|Log Files|*.log|All Files|*.*";
+            fileDialog.Filter = "Text Files|*.txt|Log Files|*.log|GZip Files|*.gz|All Files|*.*";
             fileDialog.InitialDirectory = System.IO.Path.GetDirectoryName(_filePathEdt.Text);
             fileDialog.FileName = System.IO.Path.GetFileName(_filePathEdt.Text);
             if (fileDialog.ShowDialog(this) != DialogResult.OK)

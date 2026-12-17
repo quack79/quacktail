@@ -619,13 +619,13 @@ namespace QuackTail
             {
                 if (_logFileStream != null)
                     _logFileStream.Dispose();
-                _logFileStream = new LogFileStream(configPath, tailConfig.FilePath, fileEncoding, tailConfig.FileCheckInterval, tailConfig.FileCheckPattern);
+                _logFileStream = LogFileGZipStream.Create(configPath, tailConfig.FilePath, fileEncoding, tailConfig.FileCheckInterval, tailConfig.FileCheckPattern);
             }
             if (_logTailStream == null || _logTailStream.FilePath != tailConfig.FilePath || _logTailStream.FileEncoding != fileEncoding || _logTailStream.FileCheckInterval != tailConfig.FileCheckInterval || _logTailStream.FileCheckPattern != tailConfig.FileCheckPattern)
             {
                 if (_logTailStream != null)
                     _logTailStream.Dispose();
-                _logTailStream = new LogFileStream(configPath, tailConfig.FilePath, fileEncoding, tailConfig.FileCheckInterval, tailConfig.FileCheckPattern);
+                _logTailStream = LogFileGZipStream.Create(configPath, tailConfig.FilePath, fileEncoding, tailConfig.FileCheckInterval, tailConfig.FileCheckPattern);
                 if (_logTailStream.Length > 500 * 1024 * 1024)
                 {
                     if (MessageBox.Show(this, String.Format("The file is very large, sure you want to open it?\n\nFile Name: {0}\nFile Size: {1} Megabytes", _logTailStream.FilePath, _logTailStream.Length / 1024 / 1024), "Large file detected", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) == DialogResult.No)
@@ -1036,8 +1036,8 @@ namespace QuackTail
             }
 
             // Reload with new encoding
-            _logFileStream = new LogFileStream(configPath, filePath, newEncoding, _currentTailConfig.FileCheckInterval, _currentTailConfig.FileCheckPattern);
-            _logTailStream = new LogFileStream(configPath, filePath, newEncoding, _currentTailConfig.FileCheckInterval, _currentTailConfig.FileCheckPattern);
+            _logFileStream = LogFileGZipStream.Create(configPath, filePath, newEncoding, _currentTailConfig.FileCheckInterval, _currentTailConfig.FileCheckPattern);
+            _logTailStream = LogFileGZipStream.Create(configPath, filePath, newEncoding, _currentTailConfig.FileCheckInterval, _currentTailConfig.FileCheckPattern);
             _logTailStream.FileReloadedEvent += new EventHandler(_logTailStream_FileReloadedEvent);
             _logTailStream.FileChangedEvent += new EventHandler(_logTailStream_FileChangedEvent);
 

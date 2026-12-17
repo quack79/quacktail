@@ -15,6 +15,7 @@
 
 using System;
 using System.IO;
+using System.IO.Compression;
 using System.Text;
 
 namespace QuackTail
@@ -36,13 +37,15 @@ namespace QuackTail
 
             try
             {
-                // Read first 4 bytes to check for BOM
-                byte[] bom = new byte[4];
                 using (FileStream fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+                using (Stream input = LogFileGZipStream.IsGZipFile(filePath) ? new GZipStream(fs, CompressionMode.Decompress, true) : (Stream)fs)
                 {
-                    int bytesRead = fs.Read(bom, 0, 4);
+                    // Read a sample from the start of the (decompressed) file to check for BOM and UTF8
+                    byte[] buffer = new byte[8192];
+                    int bytesRead = ReadSample(input, buffer);
                     if (bytesRead < 3)
                         return Encoding.Default;
+                    byte[] bom = buffer;
 
                     // Check for UTF8 BOM (EF BB BF)
                     if (bytesRead >= 3 && bom[0] == 0xEF && bom[1] == 0xBB && bom[2] == 0xBF)
@@ -62,11 +65,7 @@ namespace QuackTail
                         return Encoding.BigEndianUnicode;
                     }
 
-                    // Try to detect UTF8 without BOM by reading a sample
-                    fs.Seek(0, SeekOrigin.Begin);
-                    byte[] buffer = new byte[Math.Min(8192, fs.Length)];
-                    bytesRead = fs.Read(buffer, 0, buffer.Length);
-
+                    // Try to detect UTF8 without BOM from the sample
                     if (bytesRead > 0)
                     {
                         // Try to decode as UTF8 and see if it's valid
@@ -108,6 +107,20 @@ namespace QuackTail
             }
 
             return Encoding.Default;
+        }
+
+        // Fills the buffer as far as the stream allows, since a decompressing stream can return fewer bytes per read
+        private static int ReadSample(Stream input, byte[] buffer)
+        {
+            int total = 0;
+            while (total < buffer.Length)
+            {
+                int read = input.Read(buffer, total, buffer.Length - total);
+                if (read <= 0)
+                    break;
+                total += read;
+            }
+            return total;
         }
 
         /// <summary>

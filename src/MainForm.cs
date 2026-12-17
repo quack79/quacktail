@@ -326,7 +326,7 @@ namespace QuackTail
             OpenFileDialog fileDialog = new OpenFileDialog();
             fileDialog.Multiselect = true;
             fileDialog.Title = "Open Log File";
-            fileDialog.Filter = "Default Filter|*.txt;*.text;*.log*;*.xlog|Log Files|*.log*;*.xlog|Text Files|*.txt;*.text|All Files|*.*";
+            fileDialog.Filter = "Default Filter|*.txt;*.text;*.log*;*.xlog;*.gz|Log Files|*.log*;*.xlog;*log.gz|Text Files|*.txt;*.text|GZip Files|*.gz|All Files|*.*";
             if (fileDialog.ShowDialog(this) != DialogResult.OK)
                 return;
 

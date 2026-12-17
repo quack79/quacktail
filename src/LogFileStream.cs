@@ -26,8 +26,8 @@ namespace QuackTail
         string _filePath = "";
         string _filePathAbsolute = "";
         Encoding _fileEncoding = Encoding.Default;
-        FileStream _fileStream = null;
-        StreamReader _fileReader = null;
+        protected FileStream _fileStream = null;
+        protected StreamReader _fileReader = null;
         ThreadPoolQueue _threadPool = null;
         DateTime _lastFileCheck = DateTime.UtcNow;
         int _lastLineNumber = 0;
@@ -367,12 +367,18 @@ namespace QuackTail
                 return false;
             }
 
-            _fileReader = new StreamReader(_fileStream, fileEncoding, true, 65536);
+            _fileReader = CreateFileReader(_fileStream, fileEncoding ?? Encoding.Default);
 
             try
             {
                 if (!_fileReader.EndOfStream)
                     _lastFileCheckError = "";
+            }
+            catch (InvalidDataException ex)
+            {
+                CloseFile(true);
+                _lastFileCheckError = "Invalid file data - " + ex.Message;
+                return false;
             }
             catch (System.Security.SecurityException)
             {
@@ -402,6 +408,19 @@ namespace QuackTail
             _lastLineNumber = 0;
             Interlocked.Exchange(ref _fileChangedSignal, 0);
             return true;
+        }
+
+        protected virtual StreamReader CreateFileReader(FileStream fileStream, Encoding fileEncoding)
+        {
+            // StreamReader detects the BOM, which takes precedence over the specified encoding
+            return new StreamReader(fileStream, fileEncoding, true, 65536);
+        }
+
+        // Moves the reader back to the start of the file
+        protected virtual void RewindFile()
+        {
+            _fileStream.Seek(0, SeekOrigin.Begin);
+            _fileReader.DiscardBufferedData();
         }
 
         // Initialize the file system watcher: event-driven first, polling as a fallback.
@@ -545,8 +564,7 @@ namespace QuackTail
             {
                 if (lineNumber <= _lastLineNumber)
                 {
-                    _fileStream.Seek(0, SeekOrigin.Begin);
-                    _fileReader.DiscardBufferedData();
+                    RewindFile();
                     _lastLineNumber = 0;
                 }
                 else
@@ -600,6 +618,13 @@ namespace QuackTail
                     return "Cannot read file: " + _filePathAbsolute + " (" + ex.Message + ")";
                 return null;
             }
+            catch (InvalidDataException ex)
+            {
+                CloseFile(true);
+                if (lineNumber == 1)
+                    return "Cannot read file: " + _filePathAbsolute + " (Invalid file data - " + ex.Message + ")";
+                return null;
+            }
             catch (System.IO.IOException ex)
             {
                 CloseFile(true);
@@ -636,7 +661,16 @@ namespace QuackTail
                 if ((lineNumber - startLineNumberInclusive) % 1024 == 0 && progressCallback != null)
                     progressCallback(lineNumber);
 
-                line = _fileReader.ReadLine();
+                try
+                {
+                    line = _fileReader.ReadLine();
+                }
+                catch (InvalidDataException)
+                {
+                    // Corrupt compressed data, stop searching like at the end of the file
+                    CloseFile(true);
+                    return matchedLineNumber;
+                }
                 if (line == null)
                     break;
 
@@ -654,7 +688,7 @@ namespace QuackTail
         }
 
         // At EOF, resync the reader by the underlying stream length so appended content isn't missed.
-        bool TryResyncReaderAtEof()
+        protected virtual bool TryResyncReaderAtEof()
         {
             if (_fileReader == null || _fileStream == null)
                 return false;
@@ -669,20 +703,21 @@ namespace QuackTail
             return !_fileReader.EndOfStream;
         }
 
-        public int SkipLines(long lineCount)
+        // Reads up to tailLines.Length lines without caching them. The lines are stored in tailLines (ring buffer), so it holds the last lines read
+        public int FastForward(string[] tailLines)
         {
-            // Quickly fast forward to near the file bottom
             try
             {
-                long fileLength = Length - lineCount * 80 * (FileEncoding.IsSingleByte ? 1 : 2);
-                long filePosiion = Position;
-                for(int i = 0; i < lineCount && filePosiion < fileLength && !_fileReader.EndOfStream; ++i)
+                if (_fileReader == null || _fileStream == null)
+                    return -1;
+
+                for (int i = 0; i < tailLines.Length; ++i)
                 {
                     string line = ReadLine(_lastLineNumber + 1);
                     if (line == null)
-                        return _lastLineNumber;
+                        break;
 
-                    filePosiion += line.Length * (FileEncoding.IsSingleByte ? 1 : 2);
+                    tailLines[(_lastLineNumber - 1) % tailLines.Length] = line;
                 }
 
                 return _lastLineNumber;
@@ -703,6 +738,12 @@ namespace QuackTail
             {
                 CloseFile(true);
                 _lastFileCheckError = "Read file operation was aborted. File is currently not available.";
+                return -1;
+            }
+            catch (InvalidDataException ex)
+            {
+                CloseFile(true);
+                _lastFileCheckError = "Invalid file data - " + ex.Message;
                 return -1;
             }
             catch (System.IO.IOException ex)
