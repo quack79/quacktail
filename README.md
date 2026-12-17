@@ -27,9 +27,7 @@ For development, first run `.\script\init_dev.ps1` to initialize `.run` and run 
 - The target runtime is fixed to `win-x64`; after the build, directories under `.run\**\runtimes\` other than `win` and `win-x64` are removed.
 - The plugin directory is cleaned after the build, keeping only `LongMaidDisplayPlugin.*` and `s_skill.json`; main program artifacts such as `QuackTail.*` are not kept.
 
-Recommended VS Code extensions (see `.vscode/extensions.json`): **C# Dev Kit** (debugging, solutions and tests) and **C#** (language service and code analysis).
-
-Run/debug: the working directory should be `.run/` (`0run.ps1` and the VS Code `launch.json` are already set up this way). Logs are written to `.run/log/`: `YYYY-MM-DD.log` (leveled line format) and `YYYY-MM-DD_crash.log` (unhandled exceptions etc.).
+Run/debug: the working directory should be `.run/` (`0run.ps1` is already set up this way). Logs are written to `.run/log/`: `YYYY-MM-DD.log` (leveled line format) and `YYYY-MM-DD_crash.log` (unhandled exceptions etc.).
 
 Startup config directory resolution (when restoring the default session at startup): `config/` under the working directory is preferred; if the working directory has no `config/`, it falls back to `config/` next to `QuackTail.exe`.
 
@@ -136,4 +134,3 @@ Without `REPO_TOKEN`, the tag is still created and pushed with `GITHUB_TOKEN`, b
 # Wildcard File Monitor MVP
 - This repo includes an MVP for a wildcard-based file monitor (WinForms) to watch a single directory non-recursively, using * and ? patterns, with dynamic discovery and tailed-file management.
 - UI entry: `File -> Open Wildcard Monitor...` (`Ctrl+Shift+O`) to configure wildcard path monitoring directly from menu.
-- See docs/plans/2026-04-07-wildcard-file-monitor-ui-design.md for details.
