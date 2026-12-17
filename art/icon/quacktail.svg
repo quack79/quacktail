@@ -1,45 +1,27 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
-  <!-- QuackTail app icon (48 px and up). Small sizes use quacktail-small.svg. -->
+  <!-- QuackTail app icon (48 px and up): white duck with its tail trailing into highlighted log lines. Small sizes use quacktail-small.svg. -->
   <defs>
-    <linearGradient id="tile" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#26364A"/>
-      <stop offset="1" stop-color="#172230"/>
-    </linearGradient>
-    <linearGradient id="duck" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#FFE066"/>
-      <stop offset="1" stop-color="#FFC21A"/>
-    </linearGradient>
+    <clipPath id="clip"><rect x="10" y="10" width="236" height="236" rx="50"/></clipPath>
   </defs>
-
-  <!-- Log window tile -->
-  <rect x="12" y="12" width="232" height="232" rx="44" fill="url(#tile)"/>
-  <rect x="12.5" y="12.5" width="231" height="231" rx="43.5" fill="none" stroke="#3A4E66" stroke-width="1"/>
-
-  <!-- Log lines, the middle one highlighted like a matched keyword -->
-  <g stroke-linecap="round" stroke-width="14" fill="none">
-    <line x1="40" y1="48" x2="196" y2="48" stroke="#8FA8C4"/>
-    <line x1="40" y1="76" x2="112" y2="76" stroke="#FF9F1C"/>
-    <line x1="40" y1="104" x2="96" y2="104" stroke="#8FA8C4"/>
-    <line x1="40" y1="132" x2="74" y2="132" stroke="#8FA8C4" opacity="0.7"/>
+  <rect x="10" y="10" width="236" height="236" rx="50" fill="#0B5D3B"/>
+  <g clip-path="url(#clip)">
+    <path d="M-10 220 Q 70 192 140 214 T 266 206 L 266 256 L -10 256 Z" fill="#2E7D8A"/>
+    <path d="M-10 238 Q 70 216 140 234 T 266 228 L 266 256 L -10 256 Z" fill="#1F2937" opacity="0.22"/>
   </g>
-
-  <!-- Duck: body with the tail raised at the left -->
-  <path d="M34 146
-           C 52 158 70 164 92 164
-           L 150 164
-           C 196 162 224 176 224 200
-           C 224 222 200 234 160 234
-           L 98 234
-           C 58 234 34 212 34 184
-           Z" fill="url(#duck)"/>
-  <!-- Wing -->
-  <path d="M96 186 C 118 172 162 174 190 190 C 172 214 126 218 96 186 Z" fill="#F2B000"/>
-  <!-- Head -->
-  <circle cx="160" cy="110" r="44" fill="url(#duck)"/>
-  <!-- Beak -->
-  <path d="M196 100 C 214 92 236 96 240 110 C 234 124 214 128 198 124 Z" fill="#FF7A1A"/>
-  <path d="M199 113 C 214 114 228 113 239 111" fill="none" stroke="#D95E00" stroke-width="3" stroke-linecap="round"/>
-  <!-- Eye -->
-  <circle cx="172" cy="98" r="9" fill="#172230"/>
-  <circle cx="175" cy="95" r="3" fill="#FFFFFF"/>
+  <!-- tail = streaming log lines trailing behind the duck, middle one highlighted like a matched keyword -->
+  <g stroke-linecap="round" fill="none">
+    <line x1="26" y1="102" x2="124" y2="102" stroke="#BFE6F2" stroke-width="20"/>
+    <line x1="26" y1="138" x2="138" y2="138" stroke="#FBBF24" stroke-width="20"/>
+    <line x1="52" y1="174" x2="128" y2="174" stroke="#F5F8FA" stroke-width="20"/>
+  </g>
+  <!-- duck on the right, facing right -->
+  <path d="M96 152 C 96 122 124 108 154 110 C 186 112 208 134 208 160 C 208 190 182 208 150 208 C 118 208 96 188 96 152 Z" fill="#F5F8FA"/>
+  <circle cx="170" cy="98" r="40" fill="#F5F8FA"/>
+  <!-- wing -->
+  <path d="M118 154 C 138 138 166 140 182 154 C 168 174 134 176 118 154 Z" fill="#BFE6F2"/>
+  <!-- beak -->
+  <path d="M202 82 Q 228 80 233 92 Q 229 106 204 110 Z" fill="#FBBF24"/>
+  <!-- eye -->
+  <circle cx="182" cy="84" r="7" fill="#1F2937"/>
+  <circle cx="184.5" cy="81.5" r="2.3" fill="#FFFFFF"/>
 </svg>

@@ -1,26 +1,13 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
-  <!-- QuackTail app icon, simplified for 16, 24 and 32 px: fewer, thicker shapes. -->
-  <rect x="0" y="0" width="256" height="256" rx="40" fill="#1D2B3C"/>
-
-  <!-- Two thick log lines, one highlighted -->
-  <g stroke-linecap="round" stroke-width="30" fill="none">
-    <line x1="40" y1="46" x2="200" y2="46" stroke="#A6BCD6"/>
-    <line x1="40" y1="100" x2="68" y2="100" stroke="#FF9F1C"/>
+  <!-- QuackTail app icon, simplified for 16, 24 and 32 px: thicker log-line tail and fewer shapes. -->
+  <rect width="256" height="256" rx="56" fill="#0B5D3B"/>
+  <g stroke-linecap="round" fill="none">
+    <line x1="24" y1="92" x2="126" y2="92" stroke="#BFE6F2" stroke-width="34"/>
+    <line x1="24" y1="142" x2="138" y2="142" stroke="#FBBF24" stroke-width="34"/>
+    <line x1="52" y1="192" x2="130" y2="192" stroke="#F5F8FA" stroke-width="34"/>
   </g>
-
-  <!-- Duck body with raised tail -->
-  <path d="M20 140
-           C 44 156 64 162 90 162
-           L 150 162
-           C 204 160 236 176 236 204
-           C 236 230 208 244 164 244
-           L 96 244
-           C 50 244 20 220 20 186
-           Z" fill="#FFD21F"/>
-  <!-- Head -->
-  <circle cx="158" cy="112" r="52" fill="#FFD21F"/>
-  <!-- Beak -->
-  <path d="M196 96 C 222 88 250 96 254 114 C 246 132 222 136 198 130 Z" fill="#FF6A00"/>
-  <!-- Eye -->
-  <circle cx="170" cy="96" r="15" fill="#1D2B3C"/>
+  <path d="M88 164 C 88 126 122 108 158 110 C 194 112 214 138 214 168 C 214 202 186 222 150 222 C 114 222 88 198 88 164 Z" fill="#F5F8FA"/>
+  <circle cx="170" cy="102" r="48" fill="#F5F8FA"/>
+  <path d="M206 82 L 250 104 L 206 126 Z" fill="#FBBF24"/>
+  <circle cx="186" cy="88" r="13" fill="#1F2937"/>
 </svg>
