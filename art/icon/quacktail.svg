@@ -1,23 +1,47 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
   <title>QuackTail · Log roll</title>
-  <rect width="256" height="256" rx="52" fill="#0B5D3B"/>
-  <!-- The paper scroll curves directly into the back of the duck. -->
-  <!-- The head and bill use the profile from QuackSkill's app-icon.svg. -->
-  <path fill="#F5F8FA" d="M30 81c21-13 45-12 57-2 11 9 12 23 18 36
-    C109 124 113 129 117.33 125.33
-    Q108 105.33 118.67 82.67 Q130.67 56 161.33 58.67 Q188 58.67 200 88
-    L198.67 105.33 Q182.67 114.67 185.33 129.33 Q186.67 144 206 160
-    C225 177 202 195 160 195H125
+  <defs>
+    <linearGradient id="tile" x1=".38" y1=".82" x2=".7" y2="0">
+      <stop stop-color="#024237"/>
+      <stop offset="1" stop-color="#00794A"/>
+    </linearGradient>
+  </defs>
+  <rect width="256" height="256" rx="52" fill="url(#tile)"/>
+  <!-- The head and bill are drawn from the supplied QuackSkill mark. -->
+  <path fill="#FEFEFE" d="M30 81c21-13 45-12 57-2 11 9 12 23 18 36
+    C113 132 124 131 142.58 130.25
+    C143.76 124.36 142.77 119.68 139.22 114.87
+    C137.09 112 134.33 109.65 132.16 106.82
+    C128.74 102.35 127.1 97.35 127.15 91.73
+    C127.24 81.76 131.06 72.49 138.66 65.93
+    C144.54 60.84 152.27 58.15 160.02 58.02
+    C172.04 57.8 183.38 62.42 190.53 72.33
+    C192.2 74.64 193.45 76.9 196.02 80.1
+    L199 96 189.68 107.54
+    C185.49 108.45 181.49 109.65 178.72 113.15
+    C175.82 116.81 175.85 122.14 177.63 126.27
+    C180.4 132.66 186.19 137.29 191.11 142.17
+    C199.8 150.74 213 155.76 213 169
+    C213 185 192 195 160 195H125
     C66 195 42 171 42 133c0-21-2-39-12-52Z"/>
+  <!-- The raised tail curls into the back of the duck. -->
   <path fill="#BFE6F2" d="M30 81c21-13 45-12 57-2 11 9 12 23 18 36
-    C109 124 113 129 117.33 125.33
-    C130 139 126 157 109 159c-29 4-51-12-67-26 0-21-2-39-12-52Z"/>
+    C110 126 118 130 130 130.5
+    C132 145 125 157 109 159c-29 4-51-12-67-26 0-21-2-39-12-52Z"/>
   <path d="M54 91c11-3 21-1 27 5m-24 12c11-2 22 1 27 6"
-    stroke="#0B5D3B" stroke-width="8" stroke-linecap="round" fill="none"/>
-  <path d="M60 128c11-1 22 4 28 9" stroke="#0B5D3B" stroke-width="12" stroke-linecap="round" fill="none"/>
-  <path d="M60 128c11-1 22 4 28 9" stroke="#FBBF24" stroke-width="6" stroke-linecap="round" fill="none"/>
-  <g transform="translate(-32 24) scale(1.333333)">
-    <path fill="#FBBF24" d="M169 49 Q184 53 198 49 Q202 57 191 63 L171 66Z"/>
-    <circle cx="153" cy="45" r="3.5" fill="#1F2937"/>
-  </g>
+    stroke="#024237" stroke-width="8" stroke-linecap="round" fill="none"/>
+  <path d="M60 128c11-1 22 4 28 9" stroke="#024237" stroke-width="12" stroke-linecap="round" fill="none"/>
+  <path d="M60 128c11-1 22 4 28 9" stroke="#FEBF28" stroke-width="6" stroke-linecap="round" fill="none"/>
+  <path fill="#FEBF28" d="M189.68 107.54
+    C187.23 106.26 185.67 105.09 184.46 103.23
+    C182.18 99.7 184.33 98.76 186.7 95.79
+    C189.18 92.68 190.21 89.27 190.09 85.31
+    C190.05 84.09 189.53 81.19 189.96 80.13
+    C190.88 77.93 193.61 79.2 196.02 80.1
+    C196.64 80.55 197.21 81.12 197.82 81.6
+    C205 87.3 215.5 89.2 224.71 90.19
+    C227.62 90.57 231.31 91.65 230.99 95.32
+    C230.7 98.72 225.97 102.07 223.19 103.38
+    C212.89 108.24 200.9 106.59 189.68 107.54Z"/>
+  <circle cx="171.64" cy="81.01" r="4.08" fill="#0A4C47"/>
 </svg>
