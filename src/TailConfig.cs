@@ -22,6 +22,14 @@ using System.Xml.Serialization;
 
 namespace QuackTail
 {
+    public enum MdiLayoutMode
+    {
+        None,
+        Cascade,
+        TileHorizontal,
+        TileVertical,
+    }
+
     public class TailConfig
     {
         List<TailFileConfig> _tailFiles = new List<TailFileConfig>();
@@ -32,6 +40,8 @@ namespace QuackTail
         public System.Drawing.Point WindowPosition { get; set; }
         public bool MinimizedToTray { get; set; }
         public bool AlwaysOnTop { get; set; }
+        public System.Windows.Forms.FormWindowState MainWindowState { get; set; }
+        public MdiLayoutMode MdiLayout { get; set; }
     }
 
     public class TailKeywordConfig

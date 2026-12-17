@@ -36,6 +36,7 @@ namespace QuackTail
 
         private TailFileConfig _defaultTailConfig = null;
         private string _currenTailConfig = null;
+        private MdiLayoutMode _mdiLayout = MdiLayoutMode.None;
 
         private JWC.MruStripMenu _mruMenu;
         private QuackTailStorage _storage;
@@ -841,19 +842,41 @@ namespace QuackTail
             }
         }
 
+        private void ApplyMdiLayout(MdiLayoutMode layoutMode)
+        {
+            _mdiLayout = layoutMode;
+            switch (layoutMode)
+            {
+                case MdiLayoutMode.Cascade:
+                    LayoutMdi(MdiLayout.Cascade);
+                    break;
+                case MdiLayoutMode.TileHorizontal:
+                    LayoutMdi(MdiLayout.TileHorizontal);
+                    break;
+                case MdiLayoutMode.TileVertical:
+                    LayoutMdi(MdiLayout.TileVertical);
+                    break;
+            }
+        }
+
         private void cascadeWindowsToolStripMenuItem_Click(object sender, EventArgs e)
         {
-            LayoutMdi(MdiLayout.Cascade);
+            ApplyMdiLayout(MdiLayoutMode.Cascade);
         }
 
         private void tileWindowsHorizontallyToolStripMenuItem_Click(object sender, EventArgs e)
         {
-            LayoutMdi(MdiLayout.TileHorizontal);
+            ApplyMdiLayout(MdiLayoutMode.TileHorizontal);
         }
 
         private void tileWindowsVerticallyToolStripMenuItem_Click(object sender, EventArgs e)
         {
-            LayoutMdi(MdiLayout.TileVertical);
+            ApplyMdiLayout(MdiLayoutMode.TileVertical);
+        }
+
+        private void maximizeWindowToolStripMenuItem_Click(object sender, EventArgs e)
+        {
+            WindowState = WindowState == FormWindowState.Maximized ? FormWindowState.Normal : FormWindowState.Maximized;
         }
 
         private void minimizeAllToolStripMenuItem_Click(object sender, EventArgs e)
@@ -881,6 +904,7 @@ namespace QuackTail
             if (SearchForm.Instance.Visible)
                 SearchForm.Instance.Close();
             _currenTailConfig = null;
+            _mdiLayout = MdiLayoutMode.None;
             UpdateTitle();
         }
 
@@ -954,8 +978,7 @@ namespace QuackTail
                 tailConfig.SelectedTab = _MDITabControl.SelectedIndex;
             else
                 tailConfig.SelectedTab = -1;
-            tailConfig.WindowSize = Size;
-            tailConfig.WindowPosition = DesktopLocation;
+            SaveMainWindowState(tailConfig);
             tailConfig.MinimizedToTray = _trayIcon != null && _trayIcon.Visible;
             tailConfig.AlwaysOnTop = TopMost;
 
@@ -1193,8 +1216,7 @@ namespace QuackTail
                 tailConfig.SelectedTab = _MDITabControl.SelectedIndex;
             else
                 tailConfig.SelectedTab = -1;
-            tailConfig.WindowSize = Size;
-            tailConfig.WindowPosition = DesktopLocation;
+            SaveMainWindowState(tailConfig);
             tailConfig.MinimizedToTray = _trayIcon != null && _trayIcon.Visible;
             tailConfig.AlwaysOnTop = TopMost;
 
@@ -1235,7 +1257,11 @@ namespace QuackTail
             {
                 Size = tailConfig.WindowSize;
                 DesktopLocation = tailConfig.WindowPosition;
+                if (tailConfig.MainWindowState == FormWindowState.Maximized)
+                    WindowState = FormWindowState.Maximized;
             }
+
+            _mdiLayout = MdiLayoutMode.None;
 
             UpdateTitle();
 
@@ -1267,6 +1293,12 @@ namespace QuackTail
                             _MDITabControl.TabPages.Remove(mdiForm.Tag as TabPage);
                             continue;
                         }
+                        if (tailConfig.SelectedTab != -1)
+                        {
+                            // Tabbed session: show each tab maximized as it loads
+                            _MDITabControl.Visible = true;
+                            mdiForm.WindowState = FormWindowState.Maximized;
+                        }
                     }
                     mdiForm.Show();
 
@@ -1295,6 +1327,15 @@ namespace QuackTail
                 _MDITabControl.SelectedIndex = Math.Max(0, Math.Min(tailConfig.SelectedTab, _MDITabControl.TabPages.Count - 1));
                 _MDITabControl.Visible = true;
                 (_MDITabControl.SelectedTab.Tag as Form).WindowState = FormWindowState.Maximized;
+            }
+            else if (tailConfig.MdiLayout != MdiLayoutMode.None && MdiChildren.Length > 0)
+            {
+                foreach (Form childForm in MdiChildren)
+                {
+                    if (childForm.WindowState == FormWindowState.Maximized)
+                        childForm.WindowState = FormWindowState.Normal;
+                }
+                ApplyMdiLayout(tailConfig.MdiLayout);
             }
 
             if (tailConfig.MinimizedToTray)
@@ -1366,6 +1407,31 @@ namespace QuackTail
         private void windowToolStripMenuItem_DropDownOpening(object sender, EventArgs e)
         {
             enableTabsToolStripMenuItem.Checked = _MDITabControl.Visible;
+            maximizeWindowToolStripMenuItem.Checked = WindowState == FormWindowState.Maximized;
+
+            MdiLayoutMode activeLayout = _MDITabControl.Visible ? MdiLayoutMode.None : _mdiLayout;
+            cascadeWindowsToolStripMenuItem.Checked = activeLayout == MdiLayoutMode.Cascade;
+            tileWindowsHorizontallyToolStripMenuItem.Checked = activeLayout == MdiLayoutMode.TileHorizontal;
+            tileWindowsVerticallyToolStripMenuItem.Checked = activeLayout == MdiLayoutMode.TileVertical;
+        }
+
+        // Stores the main window bounds, maximized state and MDI layout in the session
+        private void SaveMainWindowState(TailConfig tailConfig)
+        {
+            if (WindowState == FormWindowState.Normal)
+            {
+                tailConfig.WindowSize = Size;
+                tailConfig.WindowPosition = DesktopLocation;
+            }
+            else
+            {
+                // Minimized or maximized, so store the normal bounds to restore to
+                tailConfig.WindowSize = RestoreBounds.Size;
+                tailConfig.WindowPosition = RestoreBounds.Location;
+            }
+
+            tailConfig.MainWindowState = WindowState == FormWindowState.Maximized ? FormWindowState.Maximized : FormWindowState.Normal;
+            tailConfig.MdiLayout = _MDITabControl != null && _MDITabControl.Visible ? MdiLayoutMode.None : _mdiLayout;
         }
 
         private void aboutToolStripMenuItem1_Click(object sender, EventArgs e)

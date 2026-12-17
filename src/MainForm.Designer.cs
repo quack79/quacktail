@@ -78,6 +78,8 @@ namespace QuackTail
             this.darkThemeToolStripMenuItem = new System.Windows.Forms.ToolStripMenuItem();
             this.systemThemeToolStripMenuItem = new System.Windows.Forms.ToolStripMenuItem();
             this.windowToolStripMenuItem = new System.Windows.Forms.ToolStripMenuItem();
+            this.maximizeWindowToolStripMenuItem = new System.Windows.Forms.ToolStripMenuItem();
+            this.toolStripSeparator7 = new System.Windows.Forms.ToolStripSeparator();
             this.enableTabsToolStripMenuItem = new System.Windows.Forms.ToolStripMenuItem();
             this.cascadeWindowsToolStripMenuItem = new System.Windows.Forms.ToolStripMenuItem();
             this.tileWindowsHorizontallyToolStripMenuItem = new System.Windows.Forms.ToolStripMenuItem();
@@ -328,6 +330,8 @@ namespace QuackTail
             // windowToolStripMenuItem
             //
             this.windowToolStripMenuItem.DropDownItems.AddRange(new System.Windows.Forms.ToolStripItem[] {
+            this.maximizeWindowToolStripMenuItem,
+            this.toolStripSeparator7,
             this.enableTabsToolStripMenuItem,
             this.cascadeWindowsToolStripMenuItem,
             this.tileWindowsHorizontallyToolStripMenuItem,
@@ -342,6 +346,18 @@ namespace QuackTail
             this.windowToolStripMenuItem.DropDownOpening += new System.EventHandler(this.windowToolStripMenuItem_DropDownOpening);
             this.windowToolStripMenuItem.DropDownItemClicked += new System.Windows.Forms.ToolStripItemClickedEventHandler(this.windowToolStripMenuItem_DropDownItemClicked);
             //
+            // maximizeWindowToolStripMenuItem
+            // 
+            this.maximizeWindowToolStripMenuItem.Name = "maximizeWindowToolStripMenuItem";
+            this.maximizeWindowToolStripMenuItem.Size = new System.Drawing.Size(212, 22);
+            this.maximizeWindowToolStripMenuItem.Text = "Maximize Window";
+            this.maximizeWindowToolStripMenuItem.Click += new System.EventHandler(this.maximizeWindowToolStripMenuItem_Click);
+            // 
+            // toolStripSeparator7
+            // 
+            this.toolStripSeparator7.Name = "toolStripSeparator7";
+            this.toolStripSeparator7.Size = new System.Drawing.Size(209, 6);
+            // 
             // enableTabsToolStripMenuItem
             //
             this.enableTabsToolStripMenuItem.Name = "enableTabsToolStripMenuItem";
@@ -530,6 +546,8 @@ namespace QuackTail
         private System.Windows.Forms.ToolStripMenuItem darkThemeToolStripMenuItem;
         private System.Windows.Forms.ToolStripMenuItem systemThemeToolStripMenuItem;
         private System.Windows.Forms.ToolStripMenuItem windowToolStripMenuItem;
+        private System.Windows.Forms.ToolStripMenuItem maximizeWindowToolStripMenuItem;
+        private System.Windows.Forms.ToolStripSeparator toolStripSeparator7;
         private System.Windows.Forms.ToolStripMenuItem enableTabsToolStripMenuItem;
         private System.Windows.Forms.ToolStripMenuItem cascadeWindowsToolStripMenuItem;
         private System.Windows.Forms.ToolStripMenuItem tileWindowsHorizontallyToolStripMenuItem;
