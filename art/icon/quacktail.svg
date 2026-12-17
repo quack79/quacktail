@@ -2,17 +2,22 @@
   <title>QuackTail · Log roll</title>
   <rect width="256" height="256" rx="52" fill="#0B5D3B"/>
   <!-- The paper scroll curves directly into the back of the duck. -->
+  <!-- The head and bill use the profile from QuackSkill's app-icon.svg. -->
   <path fill="#F5F8FA" d="M30 81c21-13 45-12 57-2 11 9 12 23 18 36
-    4 9 11 16 22 17-8-19-7-38 4-55 13-20 39-26 58-13 15 10 22 28 17 45
-    -3 10-9 17-5 28 3 9 11 14 11 24 0 21-21 34-52 34h-35
+    C109 124 113 129 117.33 125.33
+    Q108 105.33 118.67 82.67 Q130.67 56 161.33 58.67 Q188 58.67 200 88
+    L198.67 105.33 Q182.67 114.67 185.33 129.33 Q186.67 144 206 160
+    C225 177 202 195 160 195H125
     C66 195 42 171 42 133c0-21-2-39-12-52Z"/>
   <path fill="#BFE6F2" d="M30 81c21-13 45-12 57-2 11 9 12 23 18 36
-    4 9 11 16 22 17 5 14-4 26-18 27-29 4-51-12-67-26 0-21-2-39-12-52Z"/>
+    C109 124 113 129 117.33 125.33
+    C130 139 126 157 109 159c-29 4-51-12-67-26 0-21-2-39-12-52Z"/>
   <path d="M54 91c11-3 21-1 27 5m-24 12c11-2 22 1 27 6"
     stroke="#0B5D3B" stroke-width="8" stroke-linecap="round" fill="none"/>
   <path d="M60 128c11-1 22 4 28 9" stroke="#0B5D3B" stroke-width="12" stroke-linecap="round" fill="none"/>
   <path d="M60 128c11-1 22 4 28 9" stroke="#FBBF24" stroke-width="6" stroke-linecap="round" fill="none"/>
-  <path fill="#FBBF24" d="M195 95c10 4 20 5 31 3 4-1 7 3 5 7
-    -5 10-19 15-37 13-6-1-9-5-8-10 1-6 5-10 9-13Z"/>
-  <circle cx="179" cy="86" r="6" fill="#1F2937"/>
+  <g transform="translate(-32 24) scale(1.333333)">
+    <path fill="#FBBF24" d="M169 49 Q184 53 198 49 Q202 57 191 63 L171 66Z"/>
+    <circle cx="153" cy="45" r="3.5" fill="#1F2937"/>
+  </g>
 </svg>
