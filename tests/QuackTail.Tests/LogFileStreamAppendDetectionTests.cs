@@ -3,7 +3,7 @@ using System.IO;
 using System.Text;
 using Xunit;
 
-namespace SnakeTail.Tests;
+namespace QuackTail.Tests;
 
 public class LogFileStreamAppendDetectionTests
 {
@@ -47,7 +47,7 @@ public class LogFileStreamAppendDetectionTests
 
     static string CreateTempDir()
     {
-        string path = Path.Combine(Path.GetTempPath(), "snaketail-tests-" + Guid.NewGuid().ToString("N"));
+        string path = Path.Combine(Path.GetTempPath(), "quacktail-tests-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(path);
         return path;
     }

@@ -2,21 +2,21 @@
   "version": "0.2.0",
   "configurations": [
     {
-      "name": "SnakeTail (Debug)",
+      "name": "QuackTail (Debug)",
       "type": "coreclr",
       "request": "launch",
-      "preLaunchTask": "build-SnakeTail",
-      "program": "${workspaceFolder}/.temp/bin/Debug/net8.0-windows/SnakeTail.dll",
+      "preLaunchTask": "build-QuackTail",
+      "program": "${workspaceFolder}/.temp/bin/Debug/net8.0-windows/QuackTail.dll",
       "args": [],
       "cwd": "${workspaceFolder}/.run",
       "stopAtEntry": false,
       "console": "internalConsole"
     },
     {
-      "name": "SnakeTail (launch without building)",
+      "name": "QuackTail (launch without building)",
       "type": "coreclr",
       "request": "launch",
-      "program": "${workspaceFolder}/.temp/bin/Debug/net8.0-windows/SnakeTail.dll",
+      "program": "${workspaceFolder}/.temp/bin/Debug/net8.0-windows/QuackTail.dll",
       "args": [],
       "cwd": "${workspaceFolder}/.run",
       "stopAtEntry": false,

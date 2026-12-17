@@ -1,5 +1,5 @@
 #region License statement
-/* SnakeTail is free software: you can redistribute it and/or modify
+/* QuackTail is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
  * the Free Software Foundation, version 3 of the License.
  *
@@ -15,7 +15,7 @@
 
 using System;
 
-namespace SnakeTail
+namespace QuackTail
 {
     partial class MainForm
     {
@@ -414,7 +414,7 @@ namespace SnakeTail
             //
             this.aboutToolStripMenuItem1.Name = "aboutToolStripMenuItem1";
             this.aboutToolStripMenuItem1.Size = new System.Drawing.Size(170, 22);
-            this.aboutToolStripMenuItem1.Text = "&About SnakeTail";
+            this.aboutToolStripMenuItem1.Text = "&About QuackTail";
             this.aboutToolStripMenuItem1.Click += new System.EventHandler(this.aboutToolStripMenuItem1_Click);
             //
             // _MDITabControl
@@ -500,7 +500,7 @@ namespace SnakeTail
             this.IsMdiContainer = true;
             this.MainMenuStrip = this._mainMenu;
             this.Name = "MainForm";
-            this.Text = "SnakeTail";
+            this.Text = "QuackTail";
             this.FormClosing += new System.Windows.Forms.FormClosingEventHandler(this.MainForm_FormClosing);
             this.MdiChildActivate += new System.EventHandler(this.MainForm_MdiChildActivate);
             this.Shown += new System.EventHandler(this.MainForm_Shown);

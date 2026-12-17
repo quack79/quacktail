@@ -1,7 +1,7 @@
 using System.Xml.Serialization;
 using Xunit;
 
-namespace SnakeTail.Tests;
+namespace QuackTail.Tests;
 
 public class TailFileConfigPluginTests
 {

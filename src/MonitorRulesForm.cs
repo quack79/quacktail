@@ -1,6 +1,6 @@
 using System.Windows.Forms;
 
-namespace SnakeTail
+namespace QuackTail
 {
     public class MonitorRulesForm : Form
     {

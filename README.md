@@ -1,11 +1,15 @@
-# snaketail-net
+# QuackTail
 A tail tool for monitoring text log files and Windows event logs
+
+QuackTail is a fork of [SnakeTail](https://github.com/snakefoot/snaketail-net) by snakefoot (Rolf Kristensen), by way of [sunnybug/snaketail-net](https://github.com/sunnybug/snaketail-net). It is licensed under the GPL v3 like the original (see `LICENSE`).
+
+Upgrading from SnakeTail: on first start QuackTail copies your recent files, last session and theme from `%LOCALAPPDATA%\SnakeTail\xSnakeTail.db` to `%LOCALAPPDATA%\QuackTail\xQuackTail.db` (only when the QuackTail file does not exist yet). SnakeTail itself is left untouched and both can be installed side by side.
 
 ## Directory layout (convention)
 
 | Path | Description |
 |------|------|
-| `src/` | Main program source and `SnakeTail.csproj` |
+| `src/` | Main program source and `QuackTail.csproj` |
 | `tests/` | Unit tests |
 | `script/` | `build.ps1`, `publish.ps1`, `init_dev.ps1` |
 | `.temp/` | Intermediate build files and output (redirected by the csproj; do not commit) |
@@ -18,16 +22,16 @@ For development, first run `.\script\init_dev.ps1` to initialize `.run` and run 
 ## Build
 
 - A plain `dotnet build` (without an explicit `OutDir`) puts the intermediate files and default output of the main program, the test project and the `LongMaidDisplayPlugin` plugin project under `.temp/`.
-- `.\script\build.ps1`: builds the main program and then the `LongMaidDisplayPlugin` plugin in `Debug` configuration; `SnakeTail.exe` goes to `.run\` and the plugin DLL to `.run\config\plugins\DragonMaid\`.
-- `.\script\build.ps1 --release`: builds the main program and then the plugin in `Release` configuration; `SnakeTail.exe` goes to `.run\` and the plugin DLL to `.run\config\plugins\DragonMaid\`.
+- `.\script\build.ps1`: builds the main program and then the `LongMaidDisplayPlugin` plugin in `Debug` configuration; `QuackTail.exe` goes to `.run\` and the plugin DLL to `.run\config\plugins\DragonMaid\`.
+- `.\script\build.ps1 --release`: builds the main program and then the plugin in `Release` configuration; `QuackTail.exe` goes to `.run\` and the plugin DLL to `.run\config\plugins\DragonMaid\`.
 - The target runtime is fixed to `win-x64`; after the build, directories under `.run\**\runtimes\` other than `win` and `win-x64` are removed.
-- The plugin directory is cleaned after the build, keeping only `LongMaidDisplayPlugin.*` and `s_skill.json`; main program artifacts such as `SnakeTail.*` are not kept.
+- The plugin directory is cleaned after the build, keeping only `LongMaidDisplayPlugin.*` and `s_skill.json`; main program artifacts such as `QuackTail.*` are not kept.
 
 Recommended VS Code extensions (see `.vscode/extensions.json`): **C# Dev Kit** (debugging, solutions and tests) and **C#** (language service and code analysis).
 
 Run/debug: the working directory should be `.run/` (`0run.ps1` and the VS Code `launch.json` are already set up this way). Logs are written to `.run/log/`: `YYYY-MM-DD.log` (leveled line format) and `YYYY-MM-DD_crash.log` (unhandled exceptions etc.).
 
-Startup config directory resolution (when restoring the default session at startup): `config/` under the working directory is preferred; if the working directory has no `config/`, it falls back to `config/` next to `SnakeTail.exe`.
+Startup config directory resolution (when restoring the default session at startup): `config/` under the working directory is preferred; if the working directory has no `config/`, it falls back to `config/` next to `QuackTail.exe`.
 
 ## Polling and idle CPU
 
@@ -40,7 +44,7 @@ Startup config directory resolution (when restoring the default session at start
 - Fixed the tail read baseline when quick filter is on: the next line is now computed from the "unfiltered total line count", so the UI no longer goes a long time without refreshing after new content arrives.
 
 ## Automatic publishing (CI)
-After changing the version in `src/SnakeTail.csproj` and pushing to `main`/`master`, the Version Release workflow creates a tag automatically. **For the Publish workflow to be triggered**, add a Secret under the repository's Settings → Secrets and variables → Actions:
+After changing the version in `src/QuackTail.csproj` and pushing to `main`/`master`, the Version Release workflow creates a tag automatically. **For the Publish workflow to be triggered**, add a Secret under the repository's Settings → Secrets and variables → Actions:
 - **Name**: `REPO_TOKEN`
 - **Value**: a Personal Access Token (with the `repo` scope)
 

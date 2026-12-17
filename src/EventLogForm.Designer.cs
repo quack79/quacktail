@@ -1,5 +1,5 @@
 #region License statement
-/* SnakeTail is free software: you can redistribute it and/or modify
+/* QuackTail is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
  * the Free Software Foundation, version 3 of the License.
  *
@@ -13,7 +13,7 @@
  */
 #endregion
 
-namespace SnakeTail
+namespace QuackTail
 {
     partial class EventLogForm
     {
@@ -59,7 +59,7 @@ namespace SnakeTail
             System.Windows.Forms.ToolStripSeparator toolStripSeparator2;
             System.ComponentModel.ComponentResourceManager resources = new System.ComponentModel.ComponentResourceManager(typeof(EventLogForm));
             this.splitContainer1 = new System.Windows.Forms.SplitContainer();
-            this._eventListView = new SnakeTail.EventLogListView();
+            this._eventListView = new QuackTail.EventLogListView();
             this._contextMenuStrip = new System.Windows.Forms.ContextMenuStrip(this.components);
             this._eventImageList = new System.Windows.Forms.ImageList(this.components);
             this._menuStrip = new System.Windows.Forms.MenuStrip();

@@ -1,5 +1,5 @@
 #region License statement
-/* SnakeTail is free software: you can redistribute it and/or modify
+/* QuackTail is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
  * the Free Software Foundation, version 3 of the License.
  *
@@ -20,16 +20,16 @@ using System.IO.Pipes;
 using System.Threading;
 using System.Windows.Forms;
 
-namespace SnakeTail
+namespace QuackTail
 {
     static class Program
     {
         static volatile bool applicationCrashed = false;
         /// <summary>GitHub Releases API (used to check for updates), matching the tags published by the publish workflow.</summary>
-        public static readonly string GitHubReleasesApiUrl = "https://api.github.com/repos/sunnybug/snaketail-net/releases/latest";
+        public static readonly string GitHubReleasesApiUrl = "https://api.github.com/repos/quack79/quacktail/releases/latest";
 
-        const string SingleInstanceMutexName = "Local\\SnakeTail_SingleInstance";
-        const string SingleInstancePipeName = "SnakeTail_SingleInstance_Pipe";
+        const string SingleInstanceMutexName = "Local\\QuackTail_SingleInstance";
+        const string SingleInstancePipeName = "QuackTail_SingleInstance_Pipe";
 
         /// <summary>
         /// The main entry point for the application.
@@ -65,9 +65,9 @@ namespace SnakeTail
                 }
                 catch (Exception ex)
                 {
-                    AppLog.AppendCrash(ex, "SnakeTail startup");
+                    AppLog.AppendCrash(ex, "QuackTail startup");
                     // Bind an owner during startup too, so the dialog isn't hidden behind other windows
-                    MessageBox.Show(DialogOwner.Resolve(), ex.ToString(), "SnakeTail Startup Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                    MessageBox.Show(DialogOwner.Resolve(), ex.ToString(), "QuackTail Startup Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 }
             }
         }
@@ -121,7 +121,7 @@ namespace SnakeTail
             var th = new Thread(RunSingleInstancePipeServer)
             {
                 IsBackground = true,
-                Name = "SnakeTail.SingleInstancePipe"
+                Name = "QuackTail.SingleInstancePipe"
             };
             th.Start();
         }

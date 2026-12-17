@@ -10,28 +10,28 @@
     <PlatformTarget>AnyCPU</PlatformTarget>
 
     <Version>3.0.0</Version>
-    <Title>SnakeTail</Title>
+    <Title>QuackTail</Title>
     <Description>Windows Tail Utility to Monitor Trace Log Files</Description>
-    <Company>SnakeNest.com</Company>
-    <Authors>Rolf Kristensen</Authors>
+    <Company>QuackTail</Company>
+    <Authors>Rolf Kristensen (SnakeTail); quack79 (QuackTail)</Authors>
     <CurrentYear>$([System.DateTime]::Now.ToString(yyyy))</CurrentYear>
-    <Copyright>Copyright (c) 2015-$(CurrentYear) - http://snakenest.com/snaketail/</Copyright>
+    <Copyright>Copyright (c) 2015-$(CurrentYear) - http://snakenest.com/snaketail/ - QuackTail fork: https://github.com/quack79/quacktail</Copyright>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <ProjectGuid>{003BAF38-EE59-46AB-A90E-46B51791CDEA}</ProjectGuid>
-    <ApplicationIcon>Icons\Snake.ico</ApplicationIcon>
+    <ApplicationIcon>Icons\QuackTail.ico</ApplicationIcon>
     <!-- Don't embed the manifest, to avoid Unknown Hard Error; DPI is set in code by ApplicationConfiguration.Initialize -->
     <!-- <ApplicationManifest>App.manifest</ApplicationManifest> -->
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <EnableNETAnalyzers>true</EnableNETAnalyzers>
     <RunAnalyzersDuringBuild>true</RunAnalyzersDuringBuild>
-    <RepositoryUrl>https://github.com/quack79/snaketail/</RepositoryUrl>
+    <RepositoryUrl>https://github.com/quack79/quacktail</RepositoryUrl>
     <RepositoryType>git</RepositoryType>
     <NoWarn>CA2022;SYSLIB0014</NoWarn>
     <GenerateResourceWarnOnBinaryFormatterUse>false</GenerateResourceWarnOnBinaryFormatterUse>
   </PropertyGroup>
 
   <ItemGroup>
-    <InternalsVisibleTo Include="SnakeTail.Tests" />
+    <InternalsVisibleTo Include="QuackTail.Tests" />
   </ItemGroup>
 
   <ItemGroup>
@@ -46,7 +46,7 @@
     <Content Include="Icons\bullet ball glass yellow.ico" />
     <Content Include="Icons\Error.png" />
     <Content Include="Icons\Info.png" />
-    <Content Include="Icons\Snake.ico" />
+    <Content Include="Icons\QuackTail.ico" />
     <Content Include="Icons\Warning.png" />
   </ItemGroup>
 

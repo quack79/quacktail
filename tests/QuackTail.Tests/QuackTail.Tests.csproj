@@ -5,8 +5,8 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <IsPackable>false</IsPackable>
-    <RootNamespace>SnakeTail.Tests</RootNamespace>
-    <AssemblyName>SnakeTail.Tests</AssemblyName>
+    <RootNamespace>QuackTail.Tests</RootNamespace>
+    <AssemblyName>QuackTail.Tests</AssemblyName>
   </PropertyGroup>
 
   <ItemGroup>
@@ -19,7 +19,7 @@
   </ItemGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\..\src\SnakeTail.csproj" />
+    <ProjectReference Include="..\..\src\QuackTail.csproj" />
     <ProjectReference Include="..\..\plugins\LongMaidDisplayPlugin\LongMaidDisplayPlugin.csproj" />
   </ItemGroup>
 

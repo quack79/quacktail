@@ -1,6 +1,6 @@
 using System;
 
-namespace SnakeTail
+namespace QuackTail
 {
     /// <summary>
     /// Log display plugin interface: only processes text in the display pipeline; never modifies the raw log file.

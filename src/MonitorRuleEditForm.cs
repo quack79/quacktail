@@ -1,6 +1,6 @@
 using System.Windows.Forms;
 
-namespace SnakeTail
+namespace QuackTail
 {
     // Lightweight editor form for a single rule. This is a placeholder for MVP.
     public partial class MonitorRuleEditForm : Form

@@ -1,4 +1,4 @@
-# Publish SnakeTail: on tag, build and create a GitHub Release, uploading only the portable x64 build and the source zip
+# Publish QuackTail: on tag, build and create a GitHub Release, uploading only the portable x64 build and the source zip
 name: Publish
 
 on:
@@ -24,11 +24,11 @@ jobs:
         uses: microsoft/setup-msbuild@v2
 
       - name: Restore NuGet packages
-        run: dotnet restore SnakeTail.sln
+        run: dotnet restore QuackTail.sln
         shell: pwsh
 
-      - name: Build SnakeTail (portable x64)
-        run: msbuild src\SnakeTail.csproj '/p:Configuration=Release;PlatformTarget=x64' '/t:Clean;Rebuild'
+      - name: Build QuackTail (portable x64)
+        run: msbuild src\QuackTail.csproj '/p:Configuration=Release;PlatformTarget=x64' '/t:Clean;Rebuild'
         shell: pwsh
 
       - name: Locate x64 build output directory
@@ -40,14 +40,14 @@ jobs:
           )
           $outDir = $null
           foreach ($d in $candidates) {
-            if (Test-Path (Join-Path $d 'SnakeTail.exe')) {
+            if (Test-Path (Join-Path $d 'QuackTail.exe')) {
               $outDir = $d
               break
             }
           }
           if (-not $outDir) {
-            Write-Host "SnakeTail.exe not found; checked: $($candidates -join ', ')"
-            Get-ChildItem -Path .temp\bin -Recurse -Filter 'SnakeTail.exe' -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "Found: $($_.FullName)" }
+            Write-Host "QuackTail.exe not found; checked: $($candidates -join ', ')"
+            Get-ChildItem -Path .temp\bin -Recurse -Filter 'QuackTail.exe' -ErrorAction SilentlyContinue | ForEach-Object { Write-Host "Found: $($_.FullName)" }
             exit 1
           }
           "OUTDIR=$outDir" | Out-File -Append -FilePath $env:GITHUB_ENV -Encoding utf8
@@ -58,14 +58,14 @@ jobs:
         run: |
           $tag = if ($env:INPUT_TAG) { $env:INPUT_TAG } elseif ($env:GITHUB_REF -match 'refs/tags/(.+)') { $Matches[1] } else { $null }
           $version = if ($tag -match '^v(.+)$') { $Matches[1] } else { (Get-Date -Format 'yyyy.MM.dd.HHmm') }
-          if (-not $env:OUTDIR -or -not (Test-Path (Join-Path $env:OUTDIR 'SnakeTail.exe'))) {
-            Write-Error "OUTDIR is not set or invalid (SnakeTail.exe missing); check the previous step 'Locate x64 build output directory'"
+          if (-not $env:OUTDIR -or -not (Test-Path (Join-Path $env:OUTDIR 'QuackTail.exe'))) {
+            Write-Error "OUTDIR is not set or invalid (QuackTail.exe missing); check the previous step 'Locate x64 build output directory'"
             exit 1
           }
           New-Item -ItemType Directory -Force -Path publish
           Copy-Item $env:OUTDIR\* publish\ -Recurse -Force
-          Compress-Archive -Path publish\* -DestinationPath "SnakeTail-$version-portable-x64.zip" -Force
-          git archive -o "SnakeTail-$version-src.zip" HEAD
+          Compress-Archive -Path publish\* -DestinationPath "QuackTail-$version-portable-x64.zip" -Force
+          git archive -o "QuackTail-$version-src.zip" HEAD
           "VERSION=$version" | Out-File -Append -FilePath $env:GITHUB_ENV -Encoding utf8
         env:
           INPUT_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || '' }}
@@ -74,10 +74,10 @@ jobs:
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: SnakeTail-build
+          name: QuackTail-build
           path: |
-            SnakeTail-*-portable-x64.zip
-            SnakeTail-*-src.zip
+            QuackTail-*-portable-x64.zip
+            QuackTail-*-src.zip
           if-no-files-found: error
 
       - name: Create GitHub Release
@@ -86,8 +86,8 @@ jobs:
         with:
           tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
           files: |
-            SnakeTail-*-portable-x64.zip
-            SnakeTail-*-src.zip
+            QuackTail-*-portable-x64.zip
+            QuackTail-*-src.zip
           generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

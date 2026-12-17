@@ -50,9 +50,9 @@ Without breaking existing single-file Tail and the old wildcard path semantics, 
 - Documentation updates: `README.md`, `CLAUDE.md`
 
 ### Definition of Done (verifiable conditions with commands)
-- Before running `pwsh -File ".\script\build.ps1" --release`, make sure any running `SnakeTail.exe` has exited, so `.run\SnakeTail.exe` isn't locked causing `MSB3027/MSB3021`
-- `dotnet test "tests/SnakeTail.Tests/SnakeTail.Tests.csproj" --configuration Debug --filter "FullyQualifiedName~MonitorRule"`
-- `dotnet test "tests/SnakeTail.Tests/SnakeTail.Tests.csproj" --configuration Debug --filter "FullyQualifiedName~LogFileStream"`
+- Before running `pwsh -File ".\script\build.ps1" --release`, make sure any running `QuackTail.exe` has exited, so `.run\QuackTail.exe` isn't locked causing `MSB3027/MSB3021`
+- `dotnet test "tests/QuackTail.Tests/QuackTail.Tests.csproj" --configuration Debug --filter "FullyQualifiedName~MonitorRule"`
+- `dotnet test "tests/QuackTail.Tests/QuackTail.Tests.csproj" --configuration Debug --filter "FullyQualifiedName~LogFileStream"`
 - `pwsh -File ".\script\build.ps1" --release`
 - Manual/agent QA passes the following key scenarios:
   - After creating a rule, matching files already in the directory are discovered immediately
@@ -78,7 +78,7 @@ Without breaking existing single-file Tail and the old wildcard path semantics, 
 
 ## Verification Strategy
 > ZERO HUMAN INTERVENTION - all verification is agent-executed.
-- Test decision: **TDD** + xUnit (existing `tests/SnakeTail.Tests/SnakeTail.Tests.csproj`)
+- Test decision: **TDD** + xUnit (existing `tests/QuackTail.Tests/QuackTail.Tests.csproj`)
 - QA policy: every task comes with happy / failure scenarios; UI scenarios are closed out through testable logic + final agent QA
 - Evidence: `.sisyphus/evidence/task-{N}-{slug}.{ext}`
 
@@ -149,20 +149,20 @@ Wave 2: UI and wrap-up
   **References**:
   - Pattern: `src/TailConfig.cs:25-35` - Session-level configuration container `TailConfig`
   - Pattern: `src/TailConfig.cs:171-219` - Serialized field style of the existing `TailFileConfig`
-  - Pattern: `tests/SnakeTail.Tests/TailFileConfigDefaultsTests.cs:8-31` - How defaults/old-XML regression tests are written
+  - Pattern: `tests/QuackTail.Tests/TailFileConfigDefaultsTests.cs:8-31` - How defaults/old-XML regression tests are written
   - API/Type: `src/MainForm.cs:916-930` - The actual session save path via `XmlSerializer(typeof(TailConfig))`
-  - API/Type: `src/Storage/SnakeTailStorage.cs:204-230` - The default session is serialized/deserialized through the same `TailConfig`
+  - API/Type: `src/Storage/QuackTailStorage.cs:204-230` - The default session is serialized/deserialized through the same `TailConfig`
 
   **Acceptance Criteria**:
   - [ ] `TailConfig` has a non-null `MonitorRules` collection; deserializing old session XML neither throws nor yields `null`
-  - [ ] New test file `tests/SnakeTail.Tests/MonitorRuleConfigTests.cs`
-  - [ ] `dotnet test "tests/SnakeTail.Tests/SnakeTail.Tests.csproj" --configuration Debug --filter "FullyQualifiedName~MonitorRuleConfigTests"` passes
+  - [ ] New test file `tests/QuackTail.Tests/MonitorRuleConfigTests.cs`
+  - [ ] `dotnet test "tests/QuackTail.Tests/QuackTail.Tests.csproj" --configuration Debug --filter "FullyQualifiedName~MonitorRuleConfigTests"` passes
 
   **QA Scenarios**:
   ```
   Scenario: The new session model serializes/deserializes safely
     Tool: Bash
-    Steps: Run dotnet test "tests/SnakeTail.Tests/SnakeTail.Tests.csproj" --configuration Debug --filter "FullyQualifiedName~MonitorRuleConfigTests"
+    Steps: Run dotnet test "tests/QuackTail.Tests/QuackTail.Tests.csproj" --configuration Debug --filter "FullyQualifiedName~MonitorRuleConfigTests"
     Expected: All tests PASS, covering defaults and XML round-trip
     Evidence: .sisyphus/evidence/task-1-monitor-rule-config.txt
 
@@ -173,7 +173,7 @@ Wave 2: UI and wrap-up
     Evidence: .sisyphus/evidence/task-1-monitor-rule-config-error.txt
   ```
 
-  **Commit**: YES | Message: `feat(config): add monitor rule session model` | Files: [`src/TailConfig.cs`, `tests/SnakeTail.Tests/MonitorRuleConfigTests.cs`]
+  **Commit**: YES | Message: `feat(config): add monitor rule session model` | Files: [`src/TailConfig.cs`, `tests/QuackTail.Tests/MonitorRuleConfigTests.cs`]
 
 - [x] 2. Pin down rule validation, normalization and combined preview semantics
 
@@ -185,7 +185,7 @@ Wave 2: UI and wrap-up
     - `BuildPreviewPath(string directoryPath, string filePattern)`: outputs `<dir>\<pattern>`
     - `BuildDisplayName(MonitorRuleConfig)`: falls back to a default display name when the name is empty
   - Make the first-version semantics explicit: `FilePattern` corresponds only to the file name; a full path like `d:\a\b\*.log` may not be entered in the pattern box; the full path is only shown in the preview text
-  - Add `tests/SnakeTail.Tests/MonitorRuleValidationTests.cs` covering: valid patterns, empty directory, nonexistent directory, pattern with separators, case/whitespace normalization
+  - Add `tests/QuackTail.Tests/MonitorRuleValidationTests.cs` covering: valid patterns, empty directory, nonexistent directory, pattern with separators, case/whitespace normalization
 
   **Must NOT do**:
   - No support for `**`, exclusion patterns, or regex
@@ -201,19 +201,19 @@ Wave 2: UI and wrap-up
   **References**:
   - Pattern: `src/TailConfigForm.cs:61-188` - The existing config dialog's "convert values on load/before save" style
   - Pattern: `src/MainForm.cs:973-985` - Error messages must be precisely traceable; follow the explicit text concatenation style
-  - Test: `tests/SnakeTail.Tests/LogFileStreamWatcherMatchTests.cs:8-45` - Case-insensitive file matching convention on Windows
-  - Test: `tests/SnakeTail.Tests/TailFileConfigDefaultsTests.cs:8-31` - xUnit pure-logic test style
+  - Test: `tests/QuackTail.Tests/LogFileStreamWatcherMatchTests.cs:8-45` - Case-insensitive file matching convention on Windows
+  - Test: `tests/QuackTail.Tests/TailFileConfigDefaultsTests.cs:8-31` - xUnit pure-logic test style
 
   **Acceptance Criteria**:
   - [ ] `MonitorRuleValidation` returns stable, assertable error text for invalid directories and invalid patterns
   - [ ] The preview path is always output as `DirectoryPath + "\\" + FilePattern`
-  - [ ] `dotnet test "tests/SnakeTail.Tests/SnakeTail.Tests.csproj" --configuration Debug --filter "FullyQualifiedName~MonitorRuleValidationTests"` passes
+  - [ ] `dotnet test "tests/QuackTail.Tests/QuackTail.Tests.csproj" --configuration Debug --filter "FullyQualifiedName~MonitorRuleValidationTests"` passes
 
   **QA Scenarios**:
   ```
   Scenario: A valid directory + pattern produces a combined preview
     Tool: Bash
-    Steps: Run dotnet test "tests/SnakeTail.Tests/SnakeTail.Tests.csproj" --configuration Debug --filter "FullyQualifiedName~MonitorRuleValidationTests"
+    Steps: Run dotnet test "tests/QuackTail.Tests/QuackTail.Tests.csproj" --configuration Debug --filter "FullyQualifiedName~MonitorRuleValidationTests"
     Expected: All preview, display-name and normalize tests PASS
     Evidence: .sisyphus/evidence/task-2-monitor-rule-validation.txt
 
@@ -224,7 +224,7 @@ Wave 2: UI and wrap-up
     Evidence: .sisyphus/evidence/task-2-monitor-rule-validation-error.txt
   ```
 
-  **Commit**: YES | Message: `feat(monitor): add rule validation helpers` | Files: [`src/MonitorRuleValidation.cs`, `tests/SnakeTail.Tests/MonitorRuleValidationTests.cs`]
+  **Commit**: YES | Message: `feat(monitor): add rule validation helpers` | Files: [`src/MonitorRuleValidation.cs`, `tests/QuackTail.Tests/MonitorRuleValidationTests.cs`]
 
 - [x] 3. Add a directory scanning and watcher wrapper layer
 
@@ -240,7 +240,7 @@ Wave 2: UI and wrap-up
   - Emit unified events: `MatchFound(string absolutePath)`, `RuleError(string message)`
   - The `Changed` event is only a fallback for "file created first, written later" and must not cause duplicate floods; the same path must be debounced within a short time window (suggested: dedupe by path within 300ms)
   - When the directory does not exist, don't throw a UI-level exception; raise `RuleError` instead and mark the rule as not runnable
-  - Add `tests/SnakeTail.Tests/MonitorDirectoryWatcherTests.cs`: cover initial discovery, match after creation, and missing-directory error
+  - Add `tests/QuackTail.Tests/MonitorDirectoryWatcherTests.cs`: cover initial discovery, match after creation, and missing-directory error
 
   **Must NOT do**:
   - Do not reuse the "find only the latest file" logic of `LogFileStream.FindFileUsingPattern`
@@ -258,20 +258,20 @@ Wave 2: UI and wrap-up
   - Pattern: `src/LogFileStream.cs:70-149` - Approach to reload/check handling after a file change
   - Pattern: `src/LogFileStream.cs:220-237` - The old wildcard mode only finds the latest file; this task must bypass that old semantics
   - Pattern: `src/LogFileStream.cs:557-580` - The existing event-driven + debounce approach can serve as a reference
-  - Test: `tests/SnakeTail.Tests/LogFileStreamAppendDetectionTests.cs:10-67` - How file tests are written using temp directories/temp files
-  - Test: `tests/SnakeTail.Tests/LogFileStreamWatcherMatchTests.cs:34-44` - Reference for wildcard watcher semantics
+  - Test: `tests/QuackTail.Tests/LogFileStreamAppendDetectionTests.cs:10-67` - How file tests are written using temp directories/temp files
+  - Test: `tests/QuackTail.Tests/LogFileStreamWatcherMatchTests.cs:34-44` - Reference for wildcard watcher semantics
 
   **Acceptance Criteria**:
   - [ ] When a rule is enabled, matching files already in the directory are returned first
   - [ ] After a new file is created or renamed into the directory, `MatchFound` is reported only once after debouncing
   - [ ] A missing directory does not crash; the error is exposed through `RuleError`
-  - [ ] `dotnet test "tests/SnakeTail.Tests/SnakeTail.Tests.csproj" --configuration Debug --filter "FullyQualifiedName~MonitorDirectoryWatcherTests"` passes
+  - [ ] `dotnet test "tests/QuackTail.Tests/QuackTail.Tests.csproj" --configuration Debug --filter "FullyQualifiedName~MonitorDirectoryWatcherTests"` passes
 
   **QA Scenarios**:
   ```
   Scenario: Existing matching files are discovered immediately when a rule is enabled
     Tool: Bash
-    Steps: Run dotnet test "tests/SnakeTail.Tests/SnakeTail.Tests.csproj" --configuration Debug --filter "FullyQualifiedName~MonitorDirectoryWatcherTests"
+    Steps: Run dotnet test "tests/QuackTail.Tests/QuackTail.Tests.csproj" --configuration Debug --filter "FullyQualifiedName~MonitorDirectoryWatcherTests"
     Expected: Baseline discovery and new-file match tests PASS
     Evidence: .sisyphus/evidence/task-3-monitor-directory-watcher.txt
 
@@ -282,7 +282,7 @@ Wave 2: UI and wrap-up
     Evidence: .sisyphus/evidence/task-3-monitor-directory-watcher-error.txt
   ```
 
-  **Commit**: YES | Message: `feat(monitor): add directory watcher` | Files: [`src/MonitorDirectoryWatcher.cs`, `tests/SnakeTail.Tests/MonitorDirectoryWatcherTests.cs`]
+  **Commit**: YES | Message: `feat(monitor): add directory watcher` | Files: [`src/MonitorDirectoryWatcher.cs`, `tests/QuackTail.Tests/MonitorDirectoryWatcherTests.cs`]
 
 - [ ] 4. Implement the rule manager and duplicate-match dedup registry
 
@@ -296,7 +296,7 @@ Wave 2: UI and wrap-up
   - Internally maintain a **case-insensitive** set of absolute paths to suppress duplicate events for the same file
   - If a file is already managed by another rule, raise the "needs open/activate" event only once; the UI just shows that it is matched by multiple rules and does not open duplicate tabs
   - When a rule is disabled, stop its watcher but **do not close** the open `TailForm`
-  - Add `tests/SnakeTail.Tests/MonitorRuleManagerTests.cs` covering: duplicate-match dedup, files shared across rules, no further events after a rule is disabled
+  - Add `tests/QuackTail.Tests/MonitorRuleManagerTests.cs` covering: duplicate-match dedup, files shared across rules, no further events after a rule is disabled
 
   **Must NOT do**:
   - Do not stuff `MainForm` or `TailForm` directly into the manager
@@ -312,20 +312,20 @@ Wave 2: UI and wrap-up
   **References**:
   - Pattern: `src/MainForm.cs:546-617` - Existing "open or activate existing tab" convention; the manager only raises events and does not manipulate the UI directly
   - Pattern: `src/LogFileStream.cs:38-45` - Example of the existing event model (FileReloadedEvent / FileChangedEvent)
-  - Test: `tests/SnakeTail.Tests/LogFileStreamWatcherMatchTests.cs:8-45` - Case-insensitive matching regression convention
-  - Test: `tests/SnakeTail.Tests/LogFileStreamAppendDetectionTests.cs:35-66` - Temp directory/wait helper style
+  - Test: `tests/QuackTail.Tests/LogFileStreamWatcherMatchTests.cs:8-45` - Case-insensitive matching regression convention
+  - Test: `tests/QuackTail.Tests/LogFileStreamAppendDetectionTests.cs:35-66` - Temp directory/wait helper style
 
   **Acceptance Criteria**:
   - [ ] When the same path is hit by multiple events, only one pending-open event is reported
   - [ ] When the same path is matched by multiple rules at once, the UI is not asked to open multiple tabs
   - [ ] Disabling a rule only stops further discovery and does not close open tail windows
-  - [ ] `dotnet test "tests/SnakeTail.Tests/SnakeTail.Tests.csproj" --configuration Debug --filter "FullyQualifiedName~MonitorRuleManagerTests"` passes
+  - [ ] `dotnet test "tests/QuackTail.Tests/QuackTail.Tests.csproj" --configuration Debug --filter "FullyQualifiedName~MonitorRuleManagerTests"` passes
 
   **QA Scenarios**:
   ```
   Scenario: When multiple watchers hit the same file repeatedly, only one open request is triggered
     Tool: Bash
-    Steps: Run dotnet test "tests/SnakeTail.Tests/SnakeTail.Tests.csproj" --configuration Debug --filter "FullyQualifiedName~MonitorRuleManagerTests"
+    Steps: Run dotnet test "tests/QuackTail.Tests/QuackTail.Tests.csproj" --configuration Debug --filter "FullyQualifiedName~MonitorRuleManagerTests"
     Expected: All dedup and disabled-rule tests PASS
     Evidence: .sisyphus/evidence/task-4-monitor-rule-manager.txt
 
@@ -336,7 +336,7 @@ Wave 2: UI and wrap-up
     Evidence: .sisyphus/evidence/task-4-monitor-rule-manager-error.txt
   ```
 
-  **Commit**: YES | Message: `feat(monitor): add monitor rule manager` | Files: [`src/MonitorRuleManager.cs`, `tests/SnakeTail.Tests/MonitorRuleManagerTests.cs`]
+  **Commit**: YES | Message: `feat(monitor): add monitor rule manager` | Files: [`src/MonitorRuleManager.cs`, `tests/QuackTail.Tests/MonitorRuleManagerTests.cs`]
 
 - [ ] 5. Wire the rule manager into the MainForm lifecycle and session restore
 
@@ -349,7 +349,7 @@ Wave 2: UI and wrap-up
   - When a rule matches a new file, always call `BringToFrontAndOpenOrActivateTab(new[]{path})`; **do not** copy the open logic yourself
   - If a file matched by a rule already exists in a current `TailForm` tab, the dedup/activate semantics of `OpenFileOrActivateTab` must be kept
   - When the default session or an XML session is restored, rules should be restored automatically with the session
-  - Add `tests/SnakeTail.Tests/MonitorRuleSessionPersistenceTests.cs`, covering at least that rules survive a `TailConfig` round-trip; if MainForm is hard to test directly, extract a testable helper and unit test that instead of writing fragile form tests
+  - Add `tests/QuackTail.Tests/MonitorRuleSessionPersistenceTests.cs`, covering at least that rules survive a `TailConfig` round-trip; if MainForm is hard to test directly, extract a testable helper and unit test that instead of writing fragile form tests
 
   **Must NOT do**:
   - Do not hook rule logic directly into `Program.cs`
@@ -369,19 +369,19 @@ Wave 2: UI and wrap-up
   - Pattern: `src/MainForm.cs:1043-1090` - Default session save construction logic
   - Pattern: `src/MainForm.cs:1092-1175` - Session restore order
   - Pattern: `src/MainForm.cs:1491-1558` - Save/release lifecycle on close
-  - API/Type: `src/Storage/SnakeTailStorage.cs:183-230` - Default session persistence path
+  - API/Type: `src/Storage/QuackTailStorage.cs:183-230` - Default session persistence path
 
   **Acceptance Criteria**:
   - [ ] `MonitorRules` is persisted when saving both the XML session and the default session
   - [ ] After a session is restored, enabled rules start automatically and take over matching files
   - [ ] When the same path is matched, `OpenFileOrActivateTab` is still reused and no duplicate tabs are created
-  - [ ] `dotnet test "tests/SnakeTail.Tests/SnakeTail.Tests.csproj" --configuration Debug --filter "FullyQualifiedName~MonitorRuleSessionPersistenceTests"` passes
+  - [ ] `dotnet test "tests/QuackTail.Tests/QuackTail.Tests.csproj" --configuration Debug --filter "FullyQualifiedName~MonitorRuleSessionPersistenceTests"` passes
 
   **QA Scenarios**:
   ```
   Scenario: Rules are fully preserved after a session round-trip
     Tool: Bash
-    Steps: Run dotnet test "tests/SnakeTail.Tests/SnakeTail.Tests.csproj" --configuration Debug --filter "FullyQualifiedName~MonitorRuleSessionPersistenceTests"
+    Steps: Run dotnet test "tests/QuackTail.Tests/QuackTail.Tests.csproj" --configuration Debug --filter "FullyQualifiedName~MonitorRuleSessionPersistenceTests"
     Expected: XML/default-session persistence regression tests PASS
     Evidence: .sisyphus/evidence/task-5-monitor-session.txt
 
@@ -392,7 +392,7 @@ Wave 2: UI and wrap-up
     Evidence: .sisyphus/evidence/task-5-monitor-session-error.txt
   ```
 
-  **Commit**: YES | Message: `feat(main): restore monitor rules with sessions` | Files: [`src/MainForm.cs`, `tests/SnakeTail.Tests/MonitorRuleSessionPersistenceTests.cs`]
+  **Commit**: YES | Message: `feat(main): restore monitor rules with sessions` | Files: [`src/MainForm.cs`, `tests/QuackTail.Tests/MonitorRuleSessionPersistenceTests.cs`]
 
 - [ ] 6. Implement the single-rule edit dialog (MonitorRuleEditForm)
 
@@ -440,7 +440,7 @@ Wave 2: UI and wrap-up
   ```
   Scenario: The edit dialog shows the correct preview for valid input
     Tool: Bash
-    Steps: First run dotnet test "tests/SnakeTail.Tests/SnakeTail.Tests.csproj" --configuration Debug --filter "FullyQualifiedName~MonitorRuleValidationTests", then run pwsh -File ".\script\build.ps1" --release
+    Steps: First run dotnet test "tests/QuackTail.Tests/QuackTail.Tests.csproj" --configuration Debug --filter "FullyQualifiedName~MonitorRuleValidationTests", then run pwsh -File ".\script\build.ps1" --release
     Expected: Validation tests PASS and the release build succeeds, showing the UI wiring did not break compilation
     Evidence: .sisyphus/evidence/task-6-monitor-rule-edit.txt
 
@@ -485,7 +485,7 @@ Wave 2: UI and wrap-up
   - Pattern: `src/MainForm.cs:546-617` - Double-clicking a matched file must reuse the existing open/activate logic
   - Pattern: `src/MainForm.cs:655-673` - Existing style of driving menu display from right-click/current selection
   - Pattern: `src/TailConfigForm.cs:250-257` - How list items are driven by the config object in Tag
-  - API/Type: `src/Storage/SnakeTailStorage.cs:239-254` - If dialog position needs persisting, the AppSettings read/write capability can be extended
+  - API/Type: `src/Storage/QuackTailStorage.cs:239-254` - If dialog position needs persisting, the AppSettings read/write capability can be extended
 
   **Acceptance Criteria**:
   - [ ] The management dialog fully shows the rule list and the current matching file list
@@ -497,7 +497,7 @@ Wave 2: UI and wrap-up
   ```
   Scenario: Rule list and matching file list status refresh reliably
     Tool: Bash
-    Steps: Run pwsh -File ".\script\build.ps1" --release; then run dotnet test "tests/SnakeTail.Tests/SnakeTail.Tests.csproj" --configuration Debug --filter "FullyQualifiedName~MonitorRuleManagerTests"
+    Steps: Run pwsh -File ".\script\build.ps1" --release; then run dotnet test "tests/QuackTail.Tests/QuackTail.Tests.csproj" --configuration Debug --filter "FullyQualifiedName~MonitorRuleManagerTests"
     Expected: Build succeeds and manager status tests PASS, showing the status source the UI depends on is stable
     Evidence: .sisyphus/evidence/task-7-monitor-rules-form.txt
 
@@ -516,7 +516,7 @@ Wave 2: UI and wrap-up
   - Modify `src/MainForm.Designer.cs` and `src/MainForm.cs`
   - Add an item to the `File` menu: `Monitor &Rules...`, positioned after `Open File...` and before `Open EventLog...`
   - Clicking it opens `MonitorRulesForm` with owner `this`
-  - The dialog position/size persistence approach is fixed as: extend the `AppSettings` access of `SnakeTailStorage` and save `MonitorRulesForm.Bounds` and `MonitorRuleEditForm.Bounds` as keys
+  - The dialog position/size persistence approach is fixed as: extend the `AppSettings` access of `QuackTailStorage` and save `MonitorRulesForm.Bounds` and `MonitorRuleEditForm.Bounds` as keys
   - If there are no rules, the lower area of the management dialog shows empty-state text instead of a blank/broken view
   - When a rule hits a runtime error, report it through the management dialog's status column and the necessary logs, without a flood of blocking message boxes
   - Keep the tray menu consistent with the main menu: since the existing tray menu "borrows" File menu items, the new menu item needs no separate implementation; putting it in the File menu is enough for it to be reused
@@ -536,7 +536,7 @@ Wave 2: UI and wrap-up
   - Pattern: `src/MainForm.Designer.cs:128-166` - Where the `File` menu is defined
   - Pattern: `src/MainForm.cs:1233-1237` - `ShowDialog(this)` owner convention
   - Pattern: `src/MainForm.cs:1258-1277` - Implementation of the tray menu reusing `File` menu items; new menu items must be compatible with this mechanism
-  - Pattern: `src/Storage/SnakeTailStorage.cs:239-254` - Can be extended into a general settings read/write entry point
+  - Pattern: `src/Storage/QuackTailStorage.cs:239-254` - Can be extended into a general settings read/write entry point
   - Pattern: `src/MainForm.cs:1491-1558` - Style of releasing resources and swallowing errors on window close
 
   **Acceptance Criteria**:
@@ -560,7 +560,7 @@ Wave 2: UI and wrap-up
     Evidence: .sisyphus/evidence/task-8-mainform-menu-error.txt
   ```
 
-  **Commit**: YES | Message: `feat(main): wire monitor rules dialogs` | Files: [`src/MainForm.cs`, `src/MainForm.Designer.cs`, `src/Storage/SnakeTailStorage.cs`]
+  **Commit**: YES | Message: `feat(main): wire monitor rules dialogs` | Files: [`src/MainForm.cs`, `src/MainForm.Designer.cs`, `src/Storage/QuackTailStorage.cs`]
 
 - [ ] 9. Update the docs and complete the final regression notes
 
@@ -599,7 +599,7 @@ Wave 2: UI and wrap-up
   ```
   Scenario: Docs match the actual commands
     Tool: Bash
-    Steps: Following the new commands in the README, run dotnet test "tests/SnakeTail.Tests/SnakeTail.Tests.csproj" --configuration Debug --filter "FullyQualifiedName~MonitorRule", then run pwsh -File ".\script\build.ps1" --release
+    Steps: Following the new commands in the README, run dotnet test "tests/QuackTail.Tests/QuackTail.Tests.csproj" --configuration Debug --filter "FullyQualifiedName~MonitorRule", then run pwsh -File ".\script\build.ps1" --release
     Expected: The commands recorded in the README run successfully as-is
     Evidence: .sisyphus/evidence/task-9-docs.txt
 

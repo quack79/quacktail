@@ -6,7 +6,7 @@
     <ProductVersion>3.6</ProductVersion>
     <ProjectGuid>{4b757eac-87d4-443b-a404-cb8e36af0b84}</ProjectGuid>
     <SchemaVersion>2.0</SchemaVersion>
-    <OutputName>SnakeTail.Wix.$(TargetPlatform)</OutputName>
+    <OutputName>QuackTail.Wix.$(TargetPlatform)</OutputName>
     <OutputType>Package</OutputType>
     <WixTargetsPath Condition=" '$(WixTargetsPath)' == '' AND '$(MSBuildExtensionsPath32)' != '' ">$(MSBuildExtensionsPath32)\Microsoft\WiX\v3.x\Wix.targets</WixTargetsPath>
     <WixTargetsPath Condition=" '$(WixTargetsPath)' == '' ">$(MSBuildExtensionsPath)\Microsoft\WiX\v3.x\Wix.targets</WixTargetsPath>
@@ -35,8 +35,8 @@
     <Compile Include="Product.wxs" />
   </ItemGroup>
   <ItemGroup>
-    <ProjectReference Include="..\src\SnakeTail.csproj">
-      <Name>SnakeTail</Name>
+    <ProjectReference Include="..\src\QuackTail.csproj">
+      <Name>QuackTail</Name>
       <Project>{003baf38-ee59-46ab-a90e-46b51791cdea}</Project>
       <Private>True</Private>
       <DoNotHarvest>True</DoNotHarvest>

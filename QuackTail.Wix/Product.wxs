@@ -1,17 +1,18 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
-	<?define ProductName="$(var.SnakeTail.TargetName)" ?>
-	<?define CompanyName="SnakeNest.com" ?>
-	<?define ProductVersion="!(bind.FileVersion.FileId$(var.SnakeTail.TargetName))" ?>
+	<?define ProductName="$(var.QuackTail.TargetName)" ?>
+	<?define CompanyName="QuackTail" ?>
+	<?define ProductVersion="!(bind.FileVersion.FileId$(var.QuackTail.TargetName))" ?>
 
+<!-- QuackTail uses its own upgrade codes (not SnakeTail's), so installing it never removes an existing SnakeTail install; the two install side by side. -->
 <?if $(var.TargetPlatform) = x64 ?>
 	<?define ProductDisplayName = "$(var.ProductName) 64-bit" ?>
-	<?define ProductUpgradeCode = "36F9B700-080E-11E2-B6BB-29996188709B" ?>
+	<?define ProductUpgradeCode = "C50B9C25-1014-4486-B59E-DD62596C2344" ?>
 	<?define Win64 = "yes" ?>
 	<?define PlatformProgramFilesFolder = "ProgramFiles64Folder" ?>
 <?else ?>
 	<?define ProductDisplayName = "$(var.ProductName)" ?>
-	<?define ProductUpgradeCode = "3ADEC482-080E-11E2-9F18-2B996188709B" ?>
+	<?define ProductUpgradeCode = "C4451F31-6918-4920-9B31-807B2C94CBD2" ?>
 	<?define Win64 = "no" ?>
 	<?define PlatformProgramFilesFolder = "ProgramFilesFolder" ?>
 <?endif ?>
@@ -22,15 +23,15 @@
 		<MajorUpgrade DowngradeErrorMessage="A newer version of $(var.ProductDisplayName) is already installed." />
 		<MediaTemplate EmbedCab="yes"/>
 
-		<Feature Id="ProductFeature" Title="$(var.SnakeTail.ProjectName)" Level="1">
+		<Feature Id="ProductFeature" Title="$(var.QuackTail.ProjectName)" Level="1">
 			<ComponentGroupRef Id="ProductComponents" />
 		</Feature>
 
-		<Property Id="ARPHELPLINK">http://snakenest.com/</Property>
-		<Property Id="ARPURLINFOABOUT">http://snakenest.com/</Property>
+		<Property Id="ARPHELPLINK">https://github.com/quack79/quacktail</Property>
+		<Property Id="ARPURLINFOABOUT">https://github.com/quack79/quacktail</Property>
 		<Property Id="ARPSIZE">200</Property>
 		<Property Id="ARPNOMODIFY">1</Property>
-		<Property Id="ARPPRODUCTICON" Value="$(var.SnakeTail.TargetName).exe" />
+		<Property Id="ARPPRODUCTICON" Value="$(var.QuackTail.TargetName).exe" />
 	</Product>
 
 	<Fragment>
@@ -47,12 +48,12 @@
 	<Fragment>
 		<ComponentGroup Id="ProductComponents" Directory="INSTALLFOLDER">
 			<Component Id="ProductComponent" Win64="$(var.Win64)">
-				<Shortcut Id="ApplicationStartMenuShortcut" Directory="ProgramMenuFolder" Name="$(var.ProductName)" WorkingDirectory="INSTALLFOLDER" Advertise="yes" Icon="$(var.SnakeTail.TargetName).exe" IconIndex="0">
-					<Icon Id="$(var.SnakeTail.TargetName).exe" SourceFile="$(var.SnakeTail.TargetPath)" />
+				<Shortcut Id="ApplicationStartMenuShortcut" Directory="ProgramMenuFolder" Name="$(var.ProductName)" WorkingDirectory="INSTALLFOLDER" Advertise="yes" Icon="$(var.QuackTail.TargetName).exe" IconIndex="0">
+					<Icon Id="$(var.QuackTail.TargetName).exe" SourceFile="$(var.QuackTail.TargetPath)" />
 				</Shortcut>
-				<File Id="FileId$(var.SnakeTail.TargetName)" Source="$(var.SnakeTail.TargetPath)" />
-				<File Source="$(var.SnakeTail.TargetDir)$(var.SnakeTail.TargetName).pdb" />
-				<File Source="$(var.SnakeTail.TargetPath).config" />
+				<File Id="FileId$(var.QuackTail.TargetName)" Source="$(var.QuackTail.TargetPath)" />
+				<File Source="$(var.QuackTail.TargetDir)$(var.QuackTail.TargetName).pdb" />
+				<File Source="$(var.QuackTail.TargetPath).config" />
 				<!-- TODO: Insert files, registry keys, and other resources here. -->
 			</Component>
 		</ComponentGroup>

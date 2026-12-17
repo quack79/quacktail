@@ -12,6 +12,6 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\..\src\SnakeTail.csproj" />
+    <ProjectReference Include="..\..\src\QuackTail.csproj" />
   </ItemGroup>
 </Project>

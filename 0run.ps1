@@ -1,4 +1,4 @@
-﻿# Purpose: build, force-kill the target program, clear run logs and start SnakeTail; supports --test to run unit tests
+﻿# Purpose: build, force-kill the target program, clear run logs and start QuackTail; supports --test to run unit tests
 
 param(
     [switch]$Release,
@@ -62,7 +62,7 @@ function Get-ProblemLogPaths {
 
 # 1. Force-kill the target program
 Write-Host "Step 1/5: force-killing target program ..." -ForegroundColor Cyan
-Get-Process -Name "SnakeTail" -ErrorAction SilentlyContinue | Stop-Process -Force
+Get-Process -Name "QuackTail" -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep -Milliseconds 300
 
 # 2. Build
@@ -110,7 +110,7 @@ if ($Test) {
     exit 0
 }
 
-$exe = Join-Path $scriptRoot ".run\SnakeTail.exe"
+$exe = Join-Path $scriptRoot ".run\QuackTail.exe"
 if (-not (Test-Path $exe)) {
     throw "Executable not found: $exe"
 }

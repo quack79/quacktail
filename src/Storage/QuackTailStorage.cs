@@ -1,5 +1,5 @@
 #region License statement
-/* SnakeTail is free software: you can redistribute it and/or modify
+/* QuackTail is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
  * the Free Software Foundation, version 3 of the License.
  *
@@ -20,14 +20,14 @@ using System.Reflection;
 using System.Xml;
 using System.Xml.Serialization;
 
-using SnakeTail;
+using QuackTail;
 
-namespace SnakeTail.Storage
+namespace QuackTail.Storage
 {
     /// <summary>
-    /// Unified xSnakeTail.db storage: recently opened files, default session, etc., decoupled from MainForm.
+    /// Unified xQuackTail.db storage: recently opened files, default session, etc., decoupled from MainForm.
     /// </summary>
-    public sealed class SnakeTailStorage : IDisposable
+    public sealed class QuackTailStorage : IDisposable
     {
         private const string KeyDefaultSession = "DefaultSession";
         private const string KeyThemeMode = "ThemeMode";
@@ -41,13 +41,15 @@ namespace SnakeTail.Storage
         private Type _sqliteDataReaderType;
         private bool _isAvailable;
 
-        public SnakeTailStorage(string dbPath = null)
+        public QuackTailStorage(string dbPath = null)
         {
             if (string.IsNullOrEmpty(dbPath))
             {
-                // Use %LOCALAPPDATA%\SnakeTail\xSnakeTail.db so the exe directory isn't used
+                // Use %LOCALAPPDATA%\QuackTail\xQuackTail.db so the exe directory isn't used
                 string localAppData = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-                _dbPath = Path.Combine(localAppData, "SnakeTail", "xSnakeTail.db");
+                _dbPath = Path.Combine(localAppData, "QuackTail", "xQuackTail.db");
+                // QuackTail is a fork of SnakeTail: carry over the user's SnakeTail settings the first time
+                MigrateLegacyDatabase(_dbPath, Path.Combine(localAppData, "SnakeTail", "xSnakeTail.db"));
             }
             else
             {
@@ -59,6 +61,43 @@ namespace SnakeTail.Storage
         }
 
         public bool IsAvailable => _isAvailable;
+
+        /// <summary>
+        /// Copies the database a SnakeTail install left behind (recent files, default session, theme) to the
+        /// QuackTail location, once: only when the QuackTail database does not exist yet and the legacy one does.
+        /// The legacy file is copied, not moved, so SnakeTail keeps working if it is still installed.
+        /// </summary>
+        /// <returns>True when a legacy database was copied.</returns>
+        internal static bool MigrateLegacyDatabase(string dbPath, string legacyDbPath)
+        {
+            try
+            {
+                if (string.IsNullOrEmpty(dbPath) || string.IsNullOrEmpty(legacyDbPath))
+                    return false;
+                if (File.Exists(dbPath) || !File.Exists(legacyDbPath))
+                    return false;
+
+                string directory = Path.GetDirectoryName(dbPath);
+                if (!string.IsNullOrEmpty(directory))
+                    Directory.CreateDirectory(directory);
+
+                // Bring along SQLite sidecar files, so a database SnakeTail left mid-transaction stays consistent
+                foreach (string suffix in new[] { "-journal", "-wal" })
+                {
+                    if (File.Exists(legacyDbPath + suffix))
+                        File.Copy(legacyDbPath + suffix, dbPath + suffix, false);
+                }
+                File.Copy(legacyDbPath, dbPath, false);
+                AppLog.AppendDaily(AppLog.LevelInfo, "Copied SnakeTail settings from " + legacyDbPath + " to " + dbPath);
+                return true;
+            }
+            catch (Exception ex)
+            {
+                // Migration is best effort: QuackTail starts with fresh settings if the copy fails
+                AppLog.AppendDaily(AppLog.LevelWarn, "Could not copy SnakeTail settings from " + legacyDbPath + ": " + ex.Message);
+                return false;
+            }
+        }
 
         #region Recently opened files (RecentFiles)
 

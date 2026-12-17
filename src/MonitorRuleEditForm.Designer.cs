@@ -1,4 +1,4 @@
-namespace SnakeTail
+namespace QuackTail
 {
     partial class MonitorRuleEditForm
     {

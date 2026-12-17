@@ -1,5 +1,5 @@
 ﻿#region License statement
-/* SnakeTail is free software: you can redistribute it and/or modify
+/* QuackTail is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
  * the Free Software Foundation, version 3 of the License.
  * 
@@ -20,7 +20,7 @@ using System.Drawing;
 using System.Text;
 using System.Windows.Forms;
 
-namespace SnakeTail
+namespace QuackTail
 {
     partial class ExternalToolConfigForm : Form
     {
@@ -122,7 +122,7 @@ namespace SnakeTail
             else
             {
                 e.Handled = true;
-                ExternalToolConfig tmp = new SnakeTail.ExternalToolConfig();
+                ExternalToolConfig tmp = new QuackTail.ExternalToolConfig();
                 tmp.ShortcutKeyEnum = Control.ModifierKeys | e.KeyCode;
                 _shortcutEdt.Text = tmp.ShortcutKey;
                 _shortcutEdt.Select(0, 0);

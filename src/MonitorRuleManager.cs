@@ -1,9 +1,9 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
-using SnakeTail.Validation;
+using QuackTail.Validation;
 
-namespace SnakeTail
+namespace QuackTail
 {
     // Coordinates multiple MonitorDirectoryWatcher instances based on MonitorRuleConfig
     public class MonitorRuleManager : IDisposable

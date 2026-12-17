@@ -1,6 +1,6 @@
 using System.Windows.Forms;
 
-namespace SnakeTail
+namespace QuackTail
 {
     // Extension hook to launch Monitor Rules UI from MainForm
     public partial class MainForm

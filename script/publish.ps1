@@ -11,7 +11,7 @@ trap {
 
 function Publish-ReleaseToDist {
     $repoRoot = Split-Path -Parent $PSScriptRoot
-    $proj = Join-Path $repoRoot "src\SnakeTail.csproj"
+    $proj = Join-Path $repoRoot "src\QuackTail.csproj"
     $raw = Get-Content -LiteralPath $proj -Raw -Encoding UTF8
     if ($raw -notmatch '<Version>([^<]+)</Version>') {
         throw "Could not parse <Version> from the csproj"
@@ -22,11 +22,11 @@ function Publish-ReleaseToDist {
     if ($LASTEXITCODE -ne 0) { throw "Release build failed" }
 
     $outDir = Join-Path $repoRoot ".run"
-    if (-not (Test-Path (Join-Path $outDir "SnakeTail.exe"))) {
-        throw "Build output not found: $outDir\SnakeTail.exe"
+    if (-not (Test-Path (Join-Path $outDir "QuackTail.exe"))) {
+        throw "Build output not found: $outDir\QuackTail.exe"
     }
     $distRoot = Join-Path $repoRoot ".dist"
-    $distDir = Join-Path $distRoot "SnakeTail-$version"
+    $distDir = Join-Path $distRoot "QuackTail-$version"
     if (Test-Path $distDir) {
         Remove-Item -LiteralPath $distDir -Recurse -Force
     }

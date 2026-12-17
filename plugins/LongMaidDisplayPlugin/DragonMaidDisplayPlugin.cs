@@ -1,6 +1,6 @@
 using System.Text.Json;
 using System.Text.RegularExpressions;
-using SnakeTail;
+using QuackTail;
 
 namespace LongMaidDisplayPlugin
 {

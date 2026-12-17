@@ -2,7 +2,7 @@ using System.Reflection;
 using LongMaidDisplayPlugin;
 using Xunit;
 
-namespace SnakeTail.Tests;
+namespace QuackTail.Tests;
 
 public class DisplayPluginDiscoveryAndDragonMaidTests
 {
@@ -21,7 +21,7 @@ public class DisplayPluginDiscoveryAndDragonMaidTests
     public void TryLoadPluginDirectory_should_ignore_invalid_dll_and_accept_valid_plugin()
     {
         // Verify directory scanning ignores invalid DLLs and recognizes valid plugin implementations
-        string tempRoot = Path.Combine(Path.GetTempPath(), "snaketail-plugin-scan-" + Guid.NewGuid().ToString("N"));
+        string tempRoot = Path.Combine(Path.GetTempPath(), "quacktail-plugin-scan-" + Guid.NewGuid().ToString("N"));
         string pluginRoot = Path.Combine(tempRoot, "config", "plugins");
         string invalidDir = Path.Combine(pluginRoot, "invalid");
         string validDir = Path.Combine(pluginRoot, "valid");
@@ -52,7 +52,7 @@ public class DisplayPluginDiscoveryAndDragonMaidTests
     public void TryLoadPluginDirectory_should_keep_plugin_visible_when_required_config_missing()
     {
         // Verify a plugin missing required config can still be discovered and returns a precise reason for the UI.
-        string tempRoot = Path.Combine(Path.GetTempPath(), "snaketail-plugin-missing-config-" + Guid.NewGuid().ToString("N"));
+        string tempRoot = Path.Combine(Path.GetTempPath(), "quacktail-plugin-missing-config-" + Guid.NewGuid().ToString("N"));
         string pluginRoot = Path.Combine(tempRoot, "config", "plugins");
         string pluginDir = Path.Combine(pluginRoot, "DragonMaid");
         Directory.CreateDirectory(pluginDir);
@@ -81,7 +81,7 @@ public class DisplayPluginDiscoveryAndDragonMaidTests
     public void DragonMaid_should_append_skill_name_for_known_id()
     {
         // Verify the DragonMaid plugin replaces skill IDs matched by skills
-        string tempRoot = Path.Combine(Path.GetTempPath(), "snaketail-plugin-test-" + Guid.NewGuid().ToString("N"));
+        string tempRoot = Path.Combine(Path.GetTempPath(), "quacktail-plugin-test-" + Guid.NewGuid().ToString("N"));
         string pluginDir = Path.Combine(tempRoot, "config", "plugins", "DragonMaid");
         Directory.CreateDirectory(pluginDir);
         try
@@ -111,7 +111,7 @@ public class DisplayPluginDiscoveryAndDragonMaidTests
     public void DragonMaid_should_append_skill_name_for_known_passive_skill_id()
     {
         // Verify the DragonMaid plugin replaces skill IDs matched by passive_skill
-        string tempRoot = Path.Combine(Path.GetTempPath(), "snaketail-plugin-test-" + Guid.NewGuid().ToString("N"));
+        string tempRoot = Path.Combine(Path.GetTempPath(), "quacktail-plugin-test-" + Guid.NewGuid().ToString("N"));
         string pluginDir = Path.Combine(tempRoot, "config", "plugins", "DragonMaid");
         Directory.CreateDirectory(pluginDir);
         try
@@ -138,7 +138,7 @@ public class DisplayPluginDiscoveryAndDragonMaidTests
     public void DragonMaid_should_append_skill_name_for_known_aura_skills_id()
     {
         // Verify the DragonMaid plugin replaces skill IDs matched by aura_skills
-        string tempRoot = Path.Combine(Path.GetTempPath(), "snaketail-plugin-test-" + Guid.NewGuid().ToString("N"));
+        string tempRoot = Path.Combine(Path.GetTempPath(), "quacktail-plugin-test-" + Guid.NewGuid().ToString("N"));
         string pluginDir = Path.Combine(tempRoot, "config", "plugins", "DragonMaid");
         Directory.CreateDirectory(pluginDir);
         try
@@ -165,7 +165,7 @@ public class DisplayPluginDiscoveryAndDragonMaidTests
     public void DragonMaid_should_keep_passive_skill_zero_unchanged()
     {
         // Verify passive_skill: 0 with no mapping is left unchanged
-        string tempRoot = Path.Combine(Path.GetTempPath(), "snaketail-plugin-test-" + Guid.NewGuid().ToString("N"));
+        string tempRoot = Path.Combine(Path.GetTempPath(), "quacktail-plugin-test-" + Guid.NewGuid().ToString("N"));
         string pluginDir = Path.Combine(tempRoot, "config", "plugins", "DragonMaid");
         Directory.CreateDirectory(pluginDir);
         try
@@ -192,7 +192,7 @@ public class DisplayPluginDiscoveryAndDragonMaidTests
     public void DragonMaid_should_append_skill_name_for_skill_list()
     {
         // Verify a skill: [id,...] list is mapped item by item with skill names appended.
-        string tempRoot = Path.Combine(Path.GetTempPath(), "snaketail-plugin-test-" + Guid.NewGuid().ToString("N"));
+        string tempRoot = Path.Combine(Path.GetTempPath(), "quacktail-plugin-test-" + Guid.NewGuid().ToString("N"));
         string pluginDir = Path.Combine(tempRoot, "config", "plugins", "DragonMaid");
         Directory.CreateDirectory(pluginDir);
         try
@@ -219,7 +219,7 @@ public class DisplayPluginDiscoveryAndDragonMaidTests
     public void DragonMaid_should_append_skill_name_for_quoted_skills_list()
     {
         // Verify a single-line "skills": [id,...] array is mapped item by item with skill names appended.
-        string tempRoot = Path.Combine(Path.GetTempPath(), "snaketail-plugin-test-" + Guid.NewGuid().ToString("N"));
+        string tempRoot = Path.Combine(Path.GetTempPath(), "quacktail-plugin-test-" + Guid.NewGuid().ToString("N"));
         string pluginDir = Path.Combine(tempRoot, "config", "plugins", "DragonMaid");
         Directory.CreateDirectory(pluginDir);
         try
@@ -246,7 +246,7 @@ public class DisplayPluginDiscoveryAndDragonMaidTests
     public void DragonMaid_should_append_skill_name_for_multiline_skills_block()
     {
         // Verify a multi-line "skills": [ ... ] array is mapped line by line with skill names appended.
-        string tempRoot = Path.Combine(Path.GetTempPath(), "snaketail-plugin-test-" + Guid.NewGuid().ToString("N"));
+        string tempRoot = Path.Combine(Path.GetTempPath(), "quacktail-plugin-test-" + Guid.NewGuid().ToString("N"));
         string pluginDir = Path.Combine(tempRoot, "config", "plugins", "DragonMaid");
         Directory.CreateDirectory(pluginDir);
         try
@@ -294,7 +294,7 @@ public class DisplayPluginDiscoveryAndDragonMaidTests
     public void DragonMaid_should_expand_battle_effect_key_name_for_multiline_block()
     {
         // Verify a multi-line effects block expands names by key mapping.
-        string tempRoot = Path.Combine(Path.GetTempPath(), "snaketail-plugin-test-" + Guid.NewGuid().ToString("N"));
+        string tempRoot = Path.Combine(Path.GetTempPath(), "quacktail-plugin-test-" + Guid.NewGuid().ToString("N"));
         string pluginDir = Path.Combine(tempRoot, "config", "plugins", "DragonMaid");
         Directory.CreateDirectory(pluginDir);
         try

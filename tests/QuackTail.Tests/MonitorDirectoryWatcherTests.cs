@@ -4,14 +4,14 @@ using System.Threading;
 using System.Threading.Tasks;
 using Xunit;
 
-namespace SnakeTail.Tests
+namespace QuackTail.Tests
 {
     public class MonitorDirectoryWatcherTests
     {
         [Fact]
         public async Task Baseline_discovery_and_tail_on_create()
         {
-            var tempDir = Path.Combine(Path.GetTempPath(), "SnakeTail_WildcardWatcher_Test_" + Guid.NewGuid().ToString("N"));
+            var tempDir = Path.Combine(Path.GetTempPath(), "QuackTail_WildcardWatcher_Test_" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(tempDir);
             try
             {

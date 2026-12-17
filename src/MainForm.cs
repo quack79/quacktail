@@ -1,5 +1,5 @@
 #region License statement
-/* SnakeTail is free software: you can redistribute it and/or modify
+/* QuackTail is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
  * the Free Software Foundation, version 3 of the License.
  *
@@ -23,9 +23,9 @@ using System.Windows.Forms;
 using System.Xml;
 using System.Xml.Serialization;
 
-using SnakeTail.Storage;
+using QuackTail.Storage;
 
-namespace SnakeTail
+namespace QuackTail
 {
     partial class MainForm : Form
     {
@@ -38,7 +38,7 @@ namespace SnakeTail
         private string _currenTailConfig = null;
 
         private JWC.MruStripMenu _mruMenu;
-        private SnakeTailStorage _storage;
+        private QuackTailStorage _storage;
         // Records the reason for the most recent session load failure, for the multi-select summary and logging.
         private string _lastSessionLoadErrorReason = null;
         /// <summary>Tracks tabs with "unread changes", used to draw the red dot indicator.</summary>
@@ -47,8 +47,8 @@ namespace SnakeTail
         public MainForm()
         {
             InitializeComponent();
-            Icon = Properties.Resources.SnakeIcon;
-            _trayIcon.Icon = Properties.Resources.SnakeIcon;
+            Icon = Properties.Resources.AppIcon;
+            _trayIcon.Icon = Properties.Resources.AppIcon;
             _instance = this;
 
             _MDITabControl.ImageList = new ImageList();
@@ -61,11 +61,11 @@ namespace SnakeTail
             _MDITabControl.DrawMode = TabDrawMode.OwnerDrawFixed;
             _MDITabControl.DrawItem += _MDITabControl_DrawItem;
 
-            // Recently opened files use only xSnakeTail.db, not the registry
+            // Recently opened files use only xQuackTail.db, not the registry
             _mruMenu = new JWC.MruStripMenuInline(recentFilesToolStripMenuItem, recentFile1ToolStripMenuItem, new JWC.MruStripMenu.ClickedHandler(OnMruFile), null, false, 10);
             try
             {
-                _storage = new SnakeTailStorage(null);
+                _storage = new QuackTailStorage(null);
                 if (_storage.IsAvailable)
                 {
                     List<string> recentFiles = _storage.GetRecentFiles(10);
@@ -147,7 +147,7 @@ namespace SnakeTail
             }
             else
             {
-                // If there are no command-line arguments, load the last session from xSnakeTail.db
+                // If there are no command-line arguments, load the last session from xQuackTail.db
                 try
                 {
                     LoadSessionFromDb();
@@ -1114,7 +1114,7 @@ namespace SnakeTail
         }
 
         /// <summary>
-        /// Loads the last session from xSnakeTail.db
+        /// Loads the last session from xQuackTail.db
         /// </summary>
         private void LoadSessionFromDb()
         {
@@ -1149,7 +1149,7 @@ namespace SnakeTail
         }
 
         /// <summary>
-        /// Saves the session to xSnakeTail.db
+        /// Saves the session to xQuackTail.db
         /// </summary>
         private void SaveSessionToDb()
         {
@@ -1603,7 +1603,7 @@ namespace SnakeTail
         {
             try
             {
-                // Automatically save the current session to xSnakeTail.db (no longer written to XML)
+                // Automatically save the current session to xQuackTail.db (no longer written to XML)
                 try
                 {
                     bool hasOpenFiles = false;

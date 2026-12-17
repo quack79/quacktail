@@ -1,5 +1,5 @@
 #region License statement
-/* SnakeTail is free software: you can redistribute it and/or modify
+/* QuackTail is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
  * the Free Software Foundation, version 3 of the License.
  */
@@ -10,7 +10,7 @@ using System.IO;
 using System.Runtime.CompilerServices;
 using System.Text;
 
-namespace SnakeTail
+namespace QuackTail
 {
     /// <summary>Application log: daily entries go to YYYY-MM-DD.log, crashes to YYYY-MM-DD_crash.log; paths are relative to the log subdirectory of the current working directory.</summary>
     internal static class AppLog

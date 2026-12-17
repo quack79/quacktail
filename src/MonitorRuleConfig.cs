@@ -1,6 +1,6 @@
 using System;
 
-namespace SnakeTail.Validation
+namespace QuackTail.Validation
 {
     // Stable data shape for monitor rule configuration
     public class MonitorRuleConfig

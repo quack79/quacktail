@@ -1,4 +1,4 @@
-# When the version in SnakeTail.csproj changes, automatically create a tag and trigger the Publish workflow
+# When the version in QuackTail.csproj changes, automatically create a tag and trigger the Publish workflow
 name: Version Release
 
 on:
@@ -7,7 +7,7 @@ on:
       - main
       - master
     paths:
-      - 'src/SnakeTail.csproj'
+      - 'src/QuackTail.csproj'
 
 permissions:
   contents: write
@@ -25,9 +25,9 @@ jobs:
       - name: Read version
         id: version
         run: |
-          VERSION=$(grep -oP '<Version>\K[^<]+' src/SnakeTail.csproj || true)
+          VERSION=$(grep -oP '<Version>\K[^<]+' src/QuackTail.csproj || true)
           if [ -z "$VERSION" ]; then
-            VERSION=$(sed -n 's/.*<Version>\([^<]*\)<\/Version>.*/\1/p' src/SnakeTail.csproj)
+            VERSION=$(sed -n 's/.*<Version>\([^<]*\)<\/Version>.*/\1/p' src/QuackTail.csproj)
           fi
           echo "version=$VERSION" >> $GITHUB_OUTPUT
           echo "Current version: $VERSION"

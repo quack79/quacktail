@@ -1,8 +1,8 @@
 using System;
-using SnakeTail.Validation;
+using QuackTail.Validation;
 using Xunit;
 
-namespace SnakeTail.Tests
+namespace QuackTail.Tests
 {
     public class MonitorRuleConfigTests
     {

@@ -1,13 +1,13 @@
 <Project>
   <!-- Put the main program's intermediate build output under .temp -->
-  <PropertyGroup Condition="'$(MSBuildProjectName)' == 'SnakeTail'">
+  <PropertyGroup Condition="'$(MSBuildProjectName)' == 'QuackTail'">
     <BaseOutputPath>$(MSBuildThisFileDirectory).temp\bin\</BaseOutputPath>
     <BaseIntermediateOutputPath>$(MSBuildThisFileDirectory).temp\obj\</BaseIntermediateOutputPath>
   </PropertyGroup>
   <!-- Put the test project's intermediate build output under .temp -->
-  <PropertyGroup Condition="'$(MSBuildProjectName)' == 'SnakeTail.Tests'">
-    <BaseOutputPath>$(MSBuildThisFileDirectory).temp\bin\SnakeTail.Tests\</BaseOutputPath>
-    <BaseIntermediateOutputPath>$(MSBuildThisFileDirectory).temp\obj\SnakeTail.Tests\</BaseIntermediateOutputPath>
+  <PropertyGroup Condition="'$(MSBuildProjectName)' == 'QuackTail.Tests'">
+    <BaseOutputPath>$(MSBuildThisFileDirectory).temp\bin\QuackTail.Tests\</BaseOutputPath>
+    <BaseIntermediateOutputPath>$(MSBuildThisFileDirectory).temp\obj\QuackTail.Tests\</BaseIntermediateOutputPath>
   </PropertyGroup>
   <!-- Put the plugin project's intermediate build output under .temp -->
   <PropertyGroup Condition="'$(MSBuildProjectName)' == 'LongMaidDisplayPlugin'">

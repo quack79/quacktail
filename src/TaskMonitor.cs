@@ -1,5 +1,5 @@
 ﻿#region License statement
-/* SnakeTail is free software: you can redistribute it and/or modify
+/* QuackTail is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
  * the Free Software Foundation, version 3 of the License.
  * 
@@ -19,7 +19,7 @@ using System.Diagnostics;
 using System.ServiceProcess;
 using System.Security.Principal;
 
-namespace SnakeTail
+namespace QuackTail
 {
     class TaskMonitor : IDisposable
     {

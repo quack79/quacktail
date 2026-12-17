@@ -1,16 +1,16 @@
 using System;
 using System.IO;
-using SnakeTail.Validation;
+using QuackTail.Validation;
 using Xunit;
 
-namespace SnakeTail.Tests
+namespace QuackTail.Tests
 {
     public class MonitorRuleValidationTests
     {
         [Fact]
         public void NormalizeDirectoryPath_ReturnsAbsolutePath()
         {
-            string tempDir = Path.Combine(Path.GetTempPath(), "snaketail_monitor_norm_" + Guid.NewGuid().ToString("N"));
+            string tempDir = Path.Combine(Path.GetTempPath(), "quacktail_monitor_norm_" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(tempDir);
 
             string result = MonitorRuleValidation.NormalizeDirectoryPath(tempDir);
@@ -20,7 +20,7 @@ namespace SnakeTail.Tests
         [Fact]
         public void ValidateDirectory_Existing_ReturnsTrue()
         {
-            string tempDir = Path.Combine(Path.GetTempPath(), "snaketail_monitor_dir_exists_" + Guid.NewGuid().ToString("N"));
+            string tempDir = Path.Combine(Path.GetTempPath(), "quacktail_monitor_dir_exists_" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(tempDir);
 
             var (isValid, error) = MonitorRuleValidation.ValidateDirectory(tempDir);
@@ -56,7 +56,7 @@ namespace SnakeTail.Tests
         [Fact]
         public void BuildPreviewPath_ReturnsExpected()
         {
-            string dir = Path.Combine(Path.GetTempPath(), "snaketail_monitor_preview_dir_" + Guid.NewGuid().ToString("N"));
+            string dir = Path.Combine(Path.GetTempPath(), "quacktail_monitor_preview_dir_" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(dir);
             string pattern = "*.log";
             string preview = MonitorRuleValidation.BuildPreviewPath(dir, pattern);

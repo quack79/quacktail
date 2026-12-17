@@ -4,7 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Reflection;
 
-namespace SnakeTail
+namespace QuackTail
 {
     /// <summary>
     /// Information about a loaded display plugin.

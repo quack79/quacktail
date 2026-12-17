@@ -124,8 +124,8 @@
   <data name="LogIcon" type="System.Resources.ResXFileRef, System.Windows.Forms">
     <value>..\icons\log.ico;System.Drawing.Icon, System.Drawing, Version=2.0.0.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a</value>
   </data>
-  <data name="SnakeIcon" type="System.Resources.ResXFileRef, System.Windows.Forms">
-    <value>..\icons\snake.ico;System.Drawing.Icon, System.Drawing, Version=2.0.0.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a</value>
+  <data name="AppIcon" type="System.Resources.ResXFileRef, System.Windows.Forms">
+    <value>..\Icons\QuackTail.ico;System.Drawing.Icon, System.Drawing, Version=2.0.0.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a</value>
   </data>
   <data name="YellowBulletIcon" type="System.Resources.ResXFileRef, System.Windows.Forms">
     <value>..\icons\bullet ball glass yellow.ico;System.Drawing.Icon, System.Drawing, Version=2.0.0.0, Culture=neutral, PublicKeyToken=b03f5f7f11d50a3a</value>

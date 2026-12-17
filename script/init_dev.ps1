@@ -27,7 +27,7 @@ function Initialize-DevEnvironment {
         Copy-Item -LiteralPath $srcCfg -Destination $dstCfg -Force
         Write-Host "Copied default config: $dstCfg" -ForegroundColor Green
     }
-    $sln = Join-Path $repoRoot "SnakeTail.sln"
+    $sln = Join-Path $repoRoot "QuackTail.sln"
     Write-Host "dotnet restore ..." -ForegroundColor Cyan
     dotnet restore $sln
     if ($LASTEXITCODE -ne 0) { throw "dotnet restore failed" }

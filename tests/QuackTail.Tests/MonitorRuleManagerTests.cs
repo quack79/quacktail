@@ -1,17 +1,17 @@
 using System;
-using SnakeTail.Validation;
+using QuackTail.Validation;
 using System.IO;
 using System.Threading.Tasks;
 using Xunit;
 
-namespace SnakeTail.Tests
+namespace QuackTail.Tests
 {
     public class MonitorRuleManagerTests
     {
         [Fact]
         public async Task Manager_aggregates_rules_and_tracks_matches()
         {
-            var dir = Path.Combine(Path.GetTempPath(), "SnakeTail_Manager_Test_" + Guid.NewGuid().ToString("N"));
+            var dir = Path.Combine(Path.GetTempPath(), "QuackTail_Manager_Test_" + Guid.NewGuid().ToString("N"));
             Directory.CreateDirectory(dir);
             try
             {

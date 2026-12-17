@@ -1,6 +1,6 @@
 using Xunit;
 
-namespace SnakeTail.Tests;
+namespace QuackTail.Tests;
 
 public class DisplayTextProcessorTests
 {

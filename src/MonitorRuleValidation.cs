@@ -1,7 +1,7 @@
 using System;
 using System.IO;
 
-namespace SnakeTail.Validation
+namespace QuackTail.Validation
 {
     public static class MonitorRuleValidation
     {

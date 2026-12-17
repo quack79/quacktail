@@ -1,9 +1,9 @@
 using System.Drawing;
 using System.Windows.Forms;
-using SnakeTail.Storage;
+using QuackTail.Storage;
 using Xunit;
 
-namespace SnakeTail.Tests;
+namespace QuackTail.Tests;
 
 public class ThemeTests
 {
@@ -87,17 +87,17 @@ public class ThemeTests
     [Fact]
     public void Storage_should_persist_theme_mode()
     {
-        string dbPath = Path.Combine(Path.GetTempPath(), "SnakeTailThemeTest_" + Guid.NewGuid().ToString("N"), "xSnakeTail.db");
+        string dbPath = Path.Combine(Path.GetTempPath(), "QuackTailThemeTest_" + Guid.NewGuid().ToString("N"), "xQuackTail.db");
         try
         {
-            using (var storage = new SnakeTailStorage(dbPath))
+            using (var storage = new QuackTailStorage(dbPath))
             {
                 Assert.True(storage.IsAvailable);
                 Assert.Equal(ThemeMode.Light, storage.LoadThemeMode());
                 storage.SaveThemeMode(ThemeMode.System);
             }
 
-            using (var storage = new SnakeTailStorage(dbPath))
+            using (var storage = new QuackTailStorage(dbPath))
             {
                 Assert.Equal(ThemeMode.System, storage.LoadThemeMode());
                 storage.SaveThemeMode(ThemeMode.Dark);

@@ -4,7 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Text.RegularExpressions;
 
-namespace SnakeTail
+namespace QuackTail
 {
     // Watches a single directory (non-recursive) and tails files matching a wildcard pattern
     public class MonitorDirectoryWatcher : IDisposable

@@ -1,5 +1,5 @@
 #region License statement
-/* SnakeTail is free software: you can redistribute it and/or modify
+/* QuackTail is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
  * the Free Software Foundation, version 3 of the License.
  * 
@@ -20,7 +20,7 @@ using System.Drawing;
 using System.Reflection;
 using System.Windows.Forms;
 
-namespace SnakeTail
+namespace QuackTail
 {
     partial class AboutBox : Form
     {
@@ -34,7 +34,7 @@ namespace SnakeTail
             this.labelCompanyName.Text = AssemblyCompany;
             this.textBoxDescription.Text = AssemblyDescription;
 
-            this.logoPictureBox.Image = new Icon(Properties.Resources.SnakeIcon, new Size(64, 64)).ToBitmap();
+            this.logoPictureBox.Image = new Icon(Properties.Resources.AppIcon, new Size(64, 64)).ToBitmap();
             Theme.Apply(this);
         }
 

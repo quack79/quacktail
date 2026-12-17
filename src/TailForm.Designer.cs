@@ -1,5 +1,5 @@
 #region License statement
-/* SnakeTail is free software: you can redistribute it and/or modify
+/* QuackTail is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
  * the Free Software Foundation, version 3 of the License.
  *
@@ -13,7 +13,7 @@
  */
 #endregion
 
-namespace SnakeTail
+namespace QuackTail
 {
     partial class TailForm
     {
@@ -105,7 +105,7 @@ namespace SnakeTail
             this._filterCheckBox = new System.Windows.Forms.ToolStripButton();
             this._inverseCheckBox = new System.Windows.Forms.ToolStripButton();
             this._contentPanel = new System.Windows.Forms.Panel();
-            this._tailListView = new SnakeTail.LogFileListView();
+            this._tailListView = new QuackTail.LogFileListView();
             this.hiddenItem = ((System.Windows.Forms.ColumnHeader)(new System.Windows.Forms.ColumnHeader()));
             this.lineItem = ((System.Windows.Forms.ColumnHeader)(new System.Windows.Forms.ColumnHeader()));
             toolStripSeparator4 = new System.Windows.Forms.ToolStripSeparator();

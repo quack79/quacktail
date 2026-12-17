@@ -1,7 +1,7 @@
 ﻿using System;
 using System.Runtime.InteropServices;
 
-namespace SnakeTail
+namespace QuackTail
 {
     // Credits Jochen Kalmbach @ http://blog.kalmbach-software.de/2008/12/13/writing-minidumps-in-c/
 	// Credits Don Dumitru @ http://blogs.msdn.com/b/dondu/archive/2010/10/24/writing-minidumps-in-c.aspx

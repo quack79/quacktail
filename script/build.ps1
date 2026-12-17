@@ -74,7 +74,7 @@ foreach ($dir in @($mainOutDir, $pluginOutDir)) {
     }
 }
 $buildProjects = @(
-    @{ Name = "main program"; Path = (Join-Path $repoRoot "src\SnakeTail.csproj"); OutDir = $mainOutDir; ExtraArgs = @("/property:OutDir=$mainOutDir\", "/property:RuntimeIdentifier=$runtimeIdentifier", "/property:PlatformTarget=x64") },
+    @{ Name = "main program"; Path = (Join-Path $repoRoot "src\QuackTail.csproj"); OutDir = $mainOutDir; ExtraArgs = @("/property:OutDir=$mainOutDir\", "/property:RuntimeIdentifier=$runtimeIdentifier", "/property:PlatformTarget=x64") },
     @{ Name = "DragonMaid plugin"; Path = (Join-Path $repoRoot "plugins\LongMaidDisplayPlugin\LongMaidDisplayPlugin.csproj"); OutDir = $pluginOutDir; ExtraArgs = @("/property:OutDir=$pluginOutDir\", "/property:RuntimeIdentifier=$runtimeIdentifier", "/property:PlatformTarget=x64") }
 )
 

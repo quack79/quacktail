@@ -1,7 +1,7 @@
 using System.Text;
 using Xunit;
 
-namespace SnakeTail.Tests;
+namespace QuackTail.Tests;
 
 public class LogFileStreamSearchTests
 {
@@ -9,7 +9,7 @@ public class LogFileStreamSearchTests
     public void SearchTextRange_should_return_minus_one_when_text_missing()
     {
         // Should return -1 when there is no match.
-        string tempRoot = Path.Combine(Path.GetTempPath(), "snaketail-search-" + Guid.NewGuid().ToString("N"));
+        string tempRoot = Path.Combine(Path.GetTempPath(), "quacktail-search-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(tempRoot);
 
         try
@@ -32,7 +32,7 @@ public class LogFileStreamSearchTests
     public void SearchTextRange_should_return_last_match_when_requested()
     {
         // Reverse search relies on returning the last matching line.
-        string tempRoot = Path.Combine(Path.GetTempPath(), "snaketail-search-" + Guid.NewGuid().ToString("N"));
+        string tempRoot = Path.Combine(Path.GetTempPath(), "quacktail-search-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(tempRoot);
 
         try

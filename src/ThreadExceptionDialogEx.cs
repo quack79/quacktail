@@ -1,5 +1,5 @@
 #region License statement
-/* SnakeTail is free software: you can redistribute it and/or modify
+/* QuackTail is free software: you can redistribute it and/or modify
  * it under the terms of the GNU General Public License as published by
  * the Free Software Foundation, version 3 of the License.
  * 
@@ -25,7 +25,7 @@ using System.IO;
 using System.Text.Json;
 using System.Xml;
 
-namespace SnakeTail
+namespace QuackTail
 {
     partial class ThreadExceptionDialogEx : Form
     {
@@ -267,7 +267,7 @@ namespace SnakeTail
                 req.Proxy = proxy;
                 req.PreAuthenticate = true;
                 req.Accept = "application/vnd.github+json";
-                req.UserAgent = "SnakeTail";
+                req.UserAgent = "QuackTail";
                 req.KeepAlive = false;
 
                 string tagName = null;
@@ -310,7 +310,7 @@ namespace SnakeTail
                     }
                     else
                     {
-                        MessageBox.Show(DialogOwner.Resolve(), message + "\n\nPlease visit https://github.com/sunnybug/snaketail-net/releases to download it.", "New Version Available", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                        MessageBox.Show(DialogOwner.Resolve(), message + "\n\nPlease visit https://github.com/quack79/quacktail/releases to download it.", "New Version Available", MessageBoxButtons.OK, MessageBoxIcon.Information);
                     }
                     return;
                 }

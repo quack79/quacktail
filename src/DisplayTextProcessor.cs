@@ -2,7 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 
-namespace SnakeTail
+namespace QuackTail
 {
     /// <summary>
     /// Display text processor: runs plugins serially in enabled order and caches the results.

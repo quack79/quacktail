@@ -3,7 +3,7 @@ using System.Reflection;
 using System.Windows.Forms;
 using Xunit;
 
-namespace SnakeTail.Tests;
+namespace QuackTail.Tests;
 
 public class TailFormDrawTests
 {
