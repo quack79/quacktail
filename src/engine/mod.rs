@@ -16,10 +16,28 @@
 
 pub mod encoding;
 
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, TryRecvError};
+use std::sync::Arc;
+use std::time::SystemTime;
+
+use flate2::read::GzDecoder;
+use same_file::Handle;
 
 /// Lines between two sparse index checkpoints.
 pub const CHECKPOINT_INTERVAL: usize = 1024;
+
+/// Maximum number of decoded line blocks kept in memory for plain files.
+const MAX_CACHED_BLOCKS: usize = 2;
+
+/// Bytes read from the end of a file to build the initial tail preview.
+const TAIL_PREVIEW_BYTES: usize = 256 * 1024;
+
+/// Maximum number of tail preview lines served while lazy indexing is running.
+const TAIL_PREVIEW_LINES: usize = 200;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EncodingKind {
@@ -42,7 +60,7 @@ impl EncodingKind {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct FileStatus {
     pub path: PathBuf,
     pub encoding: EncodingKind,
@@ -51,54 +69,1469 @@ pub struct FileStatus {
     /// On-disk size (compressed size for `.gz`).
     pub size_bytes: u64,
     pub is_gzip: bool,
+    /// Whether the background initial index is still being built.
+    pub indexing: bool,
+    /// Progress of the background initial index in `0.0..=1.0` (1.0 when idle).
+    pub index_progress: f32,
     /// Last open/read error, if the file is currently unavailable. Old content is kept.
     pub error: Option<String>,
 }
 
 pub struct LogFile {
-    _private: (),
+    path: PathBuf,
+    encoding: EncodingKind,
+    file: File,
+    identity: Handle,
+    error: Option<String>,
+    content: Content,
+}
+
+enum Content {
+    Plain(Plain),
+    Gzip(Gzip),
+    Loading(Loading),
+}
+
+struct Plain {
+    /// Byte offset of every `CHECKPOINT_INTERVAL`-th line start (line 0 first).
+    checkpoints: Vec<u64>,
+    line_count: usize,
+    /// Number of bytes of the current file reflected in the index.
+    indexed_len: u64,
+    /// Whether the last indexed line currently lacks a terminating newline.
+    unterminated_last: bool,
+    cache: BlockCache,
+}
+
+struct Gzip {
+    /// Decompressed lines, kept as a read-only snapshot (documented limitation).
+    lines: Vec<String>,
+    disk_len: u64,
+    mtime: Option<SystemTime>,
+}
+
+type IndexOutcome = (Vec<u64>, usize, bool, u64);
+type IndexMessage = Result<IndexOutcome, String>;
+
+struct Loading {
+    /// Last decoded lines of the file, served while the index is built.
+    tail_lines: Vec<String>,
+    /// Current known file length (including appended bytes seen by `poll`).
+    file_len: u64,
+    /// Length covered by the initial background index pass.
+    target_len: u64,
+    /// Absolute byte offset scanned so far by the indexer thread.
+    progress: Arc<AtomicU64>,
+    /// Last progress value reported by `poll`.
+    scanned_len: u64,
+    receiver: mpsc::Receiver<IndexMessage>,
+    failed: bool,
+}
+
+struct Loaded {
+    encoding: EncodingKind,
+    file: File,
+    identity: Handle,
+    content: Content,
+}
+
+#[derive(Default)]
+struct BlockCache {
+    blocks: Vec<CachedBlock>,
+}
+
+struct CachedBlock {
+    block: usize,
+    lines: Vec<String>,
+}
+
+impl BlockCache {
+    fn clear(&mut self) {
+        self.blocks.clear();
+    }
+
+    fn get(&self, block: usize) -> Option<&[String]> {
+        self.blocks
+            .iter()
+            .find(|cached| cached.block == block)
+            .map(|cached| cached.lines.as_slice())
+    }
+
+    fn insert(&mut self, block: usize, lines: Vec<String>) {
+        if self.blocks.iter().any(|cached| cached.block == block) {
+            return;
+        }
+        if self.blocks.len() >= MAX_CACHED_BLOCKS {
+            self.blocks.remove(0);
+        }
+        self.blocks.push(CachedBlock { block, lines });
+    }
+}
+
+enum PollAction {
+    None,
+    Reload,
+    Extend(u64),
 }
 
 impl LogFile {
     /// Opens a plain or `.gz` log file. Builds the sparse line index without keeping
     /// the file contents in memory.
     pub fn open(path: &Path) -> Result<LogFile, String> {
-        let _ = path;
-        todo!()
+        let loaded = load_path(path)?;
+        Ok(Self::from_loaded(path, loaded))
+    }
+
+    /// Opens a plain log file immediately with a tail preview and builds its sparse
+    /// index on a background thread. `.gz` files are loaded synchronously as snapshots.
+    pub fn open_lazy(path: &Path) -> Result<LogFile, String> {
+        let loaded = load_path_lazy(path)?;
+        Ok(Self::from_loaded(path, loaded))
+    }
+
+    fn from_loaded(path: &Path, loaded: Loaded) -> LogFile {
+        LogFile {
+            path: path.to_path_buf(),
+            encoding: loaded.encoding,
+            file: loaded.file,
+            identity: loaded.identity,
+            error: None,
+            content: loaded.content,
+        }
     }
 
     /// Cheap status snapshot for the status bar.
     pub fn status(&self) -> FileStatus {
-        todo!()
+        let (line_count, size_bytes, is_gzip) = match &self.content {
+            Content::Plain(plain) => (plain.line_count, plain.indexed_len, false),
+            Content::Gzip(gzip) => (gzip.lines.len(), gzip.disk_len, true),
+            Content::Loading(loading) => (loading.tail_lines.len(), loading.file_len, false),
+        };
+        FileStatus {
+            path: self.path.clone(),
+            encoding: self.encoding,
+            line_count,
+            size_bytes,
+            is_gzip,
+            indexing: self.is_indexing(),
+            index_progress: self.index_progress(),
+            error: self.error.clone(),
+        }
     }
 
     /// Total number of indexed lines.
     pub fn line_count(&self) -> usize {
-        todo!()
+        match &self.content {
+            Content::Plain(plain) => plain.line_count,
+            Content::Gzip(gzip) => gzip.lines.len(),
+            Content::Loading(loading) => loading.tail_lines.len(),
+        }
+    }
+
+    /// Whether the initial background index is still being built.
+    pub fn is_indexing(&self) -> bool {
+        matches!(&self.content, Content::Loading(loading) if !loading.failed)
+    }
+
+    /// Progress of the initial background index in `0.0..=1.0`; 1.0 when not indexing.
+    pub fn index_progress(&self) -> f32 {
+        match &self.content {
+            Content::Loading(loading) if !loading.failed => {
+                if loading.target_len == 0 {
+                    1.0
+                } else {
+                    let scanned = loading.progress.load(Ordering::Relaxed) as f32;
+                    (scanned / loading.target_len as f32).clamp(0.0, 1.0)
+                }
+            }
+            _ => 1.0,
+        }
     }
 
     /// Returns decoded line `index` (0-based, terminator stripped), or `None` when out of range.
     pub fn line(&mut self, index: usize) -> Option<String> {
-        let _ = index;
-        todo!()
+        match &mut self.content {
+            Content::Gzip(gzip) => gzip.lines.get(index).cloned(),
+            Content::Loading(loading) => loading.tail_lines.get(index).cloned(),
+            Content::Plain(plain) => {
+                if index >= plain.line_count {
+                    return None;
+                }
+                let kind = self.encoding;
+                let block = index / CHECKPOINT_INTERVAL;
+                if let Err(err) = plain.ensure_block(&mut self.file, kind, block) {
+                    self.error = Some(err);
+                    return None;
+                }
+                let base = block * CHECKPOINT_INTERVAL;
+                plain.cache.get(block)?.get(index - base).cloned()
+            }
+        }
     }
 
     /// Returns up to `count` consecutive lines starting at `start`. Lines past the end
     /// are omitted. Uses the block cache; cheap for windows inside the same block.
     pub fn lines(&mut self, start: usize, count: usize) -> Vec<String> {
-        let _ = (start, count);
-        todo!()
+        if count == 0 {
+            return Vec::new();
+        }
+        match &mut self.content {
+            Content::Gzip(gzip) => {
+                if start >= gzip.lines.len() {
+                    return Vec::new();
+                }
+                let end = start.saturating_add(count).min(gzip.lines.len());
+                gzip.lines[start..end].to_vec()
+            }
+            Content::Loading(loading) => {
+                if start >= loading.tail_lines.len() {
+                    return Vec::new();
+                }
+                let end = start.saturating_add(count).min(loading.tail_lines.len());
+                loading.tail_lines[start..end].to_vec()
+            }
+            Content::Plain(plain) => {
+                if start >= plain.line_count {
+                    return Vec::new();
+                }
+                let end = start.saturating_add(count).min(plain.line_count);
+                let mut result = Vec::with_capacity(end - start);
+                let mut index = start;
+                let kind = self.encoding;
+                while index < end {
+                    let block = index / CHECKPOINT_INTERVAL;
+                    let base = block * CHECKPOINT_INTERVAL;
+                    if let Err(err) = plain.ensure_block(&mut self.file, kind, block) {
+                        self.error = Some(err);
+                        break;
+                    }
+                    let Some(block_lines) = plain.cache.get(block) else {
+                        break;
+                    };
+                    let local = index - base;
+                    if local >= block_lines.len() {
+                        break;
+                    }
+                    let take = (end - index).min(block_lines.len() - local);
+                    result.extend(block_lines[local..local + take].iter().cloned());
+                    index += take;
+                }
+                result
+            }
+        }
     }
 
     /// Polls for appended data, truncation, replacement/rotation, and missing files.
     /// Returns `true` when the view may have changed (new/updated lines, reload,
     /// recovered or newly lost file). Cheap when nothing changed.
     pub fn poll(&mut self) -> bool {
-        todo!()
+        if matches!(&self.content, Content::Loading(_)) {
+            return self.poll_loading();
+        }
+
+        let metadata = match fs::metadata(&self.path) {
+            Ok(metadata) => metadata,
+            Err(err) => {
+                let message = format!("{}: {}", self.path.display(), err);
+                let changed = self.error.as_deref() != Some(message.as_str());
+                self.error = Some(message);
+                return changed;
+            }
+        };
+
+        // The file was previously missing or a reload failed: recover by reloading.
+        if self.error.is_some() {
+            return self.try_reload_sync_and_report();
+        }
+
+        let path_handle = match Handle::from_path(&self.path) {
+            Ok(handle) => handle,
+            Err(err) => {
+                self.error = Some(format!("{}: {}", self.path.display(), err));
+                return true;
+            }
+        };
+        if path_handle != self.identity {
+            return self.try_reload_sync_and_report();
+        }
+
+        let len = metadata.len();
+        let kind = self.encoding;
+        let action = match &mut self.content {
+            Content::Plain(plain) => {
+                if len < plain.indexed_len
+                    || (len > plain.indexed_len
+                        && encoding::is_utf16(kind)
+                        && !plain.indexed_len.is_multiple_of(2))
+                {
+                    PollAction::Reload
+                } else if len > plain.indexed_len {
+                    PollAction::Extend(len)
+                } else {
+                    PollAction::None
+                }
+            }
+            Content::Gzip(gzip) => {
+                let mtime = metadata.modified().ok();
+                if len != gzip.disk_len || mtime != gzip.mtime {
+                    PollAction::Reload
+                } else {
+                    PollAction::None
+                }
+            }
+            Content::Loading(_) => PollAction::None,
+        };
+
+        match action {
+            PollAction::None => false,
+            PollAction::Reload => self.try_reload_sync_and_report(),
+            PollAction::Extend(new_len) => {
+                let result = match &mut self.content {
+                    Content::Plain(plain) => plain.extend(&mut self.file, kind, new_len),
+                    Content::Gzip(_) | Content::Loading(_) => Ok(()),
+                };
+                match result {
+                    Ok(()) => true,
+                    Err(err) => {
+                        let changed = self.error.as_deref() != Some(err.as_str());
+                        self.error = Some(err);
+                        changed
+                    }
+                }
+            }
+        }
     }
 
-    /// Forces a full reload (re-detect encoding, re-index, re-read line count).
+    fn poll_loading(&mut self) -> bool {
+        let metadata = match fs::metadata(&self.path) {
+            Ok(metadata) => metadata,
+            Err(err) => {
+                let message = format!("{}: {}", self.path.display(), err);
+                let changed = self.error.as_deref() != Some(message.as_str());
+                self.error = Some(message);
+                return changed;
+            }
+        };
+
+        let failed = match &self.content {
+            Content::Loading(loading) => loading.failed,
+            _ => return false,
+        };
+
+        // File reappeared after having been missing; start a fresh lazy load.
+        if self.error.is_some() && !failed {
+            return self.start_lazy_reload_and_report();
+        }
+
+        let path_handle = match Handle::from_path(&self.path) {
+            Ok(handle) => handle,
+            Err(err) => {
+                let message = format!("{}: {}", self.path.display(), err);
+                let changed = self.error.as_deref() != Some(message.as_str());
+                self.error = Some(message);
+                return changed;
+            }
+        };
+        if path_handle != self.identity {
+            return self.start_lazy_reload_and_report();
+        }
+
+        let len = metadata.len();
+        let file_len = match &self.content {
+            Content::Loading(loading) => loading.file_len,
+            _ => return false,
+        };
+        if len < file_len {
+            return self.start_lazy_reload_and_report();
+        }
+
+        let mut changed = false;
+        if len > file_len {
+            let kind = self.encoding;
+            let preview = match read_tail_preview(&mut self.file, kind, len) {
+                Ok(lines) => lines,
+                Err(err) => {
+                    let message = format!("read {} failed: {err}", self.path.display());
+                    let changed = self.error.as_deref() != Some(message.as_str());
+                    self.error = Some(message);
+                    return changed;
+                }
+            };
+            if let Content::Loading(loading) = &mut self.content {
+                loading.file_len = len;
+                if loading.tail_lines != preview {
+                    loading.tail_lines = preview;
+                    changed = true;
+                }
+            }
+        }
+
+        if let Content::Loading(loading) = &mut self.content {
+            let scanned = loading.progress.load(Ordering::Relaxed);
+            if scanned != loading.scanned_len {
+                loading.scanned_len = scanned;
+                changed = true;
+            }
+        }
+
+        let result = match &mut self.content {
+            Content::Loading(loading) if !loading.failed => match loading.receiver.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Disconnected) => {
+                    Some(Err("background indexer stopped unexpectedly".to_owned()))
+                }
+                Err(TryRecvError::Empty) => None,
+            },
+            _ => None,
+        };
+
+        if let Some(result) = result {
+            match result {
+                Ok((checkpoints, line_count, unterminated_last, bytes_covered)) => {
+                    let kind = self.encoding;
+                    let mut plain = Plain {
+                        checkpoints,
+                        line_count,
+                        indexed_len: bytes_covered,
+                        unterminated_last,
+                        cache: BlockCache::default(),
+                    };
+                    if len > bytes_covered {
+                        if encoding::is_utf16(kind) && !bytes_covered.is_multiple_of(2) {
+                            return self.start_lazy_reload_and_report();
+                        }
+                        if let Err(err) = plain.extend(&mut self.file, kind, len) {
+                            self.content = Content::Plain(plain);
+                            self.error = Some(err);
+                            return true;
+                        }
+                    }
+                    self.content = Content::Plain(plain);
+                    self.error = None;
+                    return true;
+                }
+                Err(err) => {
+                    if let Content::Loading(loading) = &mut self.content {
+                        loading.failed = true;
+                    }
+                    self.error = Some(err);
+                    return true;
+                }
+            }
+        }
+
+        changed
+    }
+
+    /// Forces a fresh lazy reload (re-detect encoding, new preview, background re-index).
     pub fn reload(&mut self) {
-        todo!()
+        match load_path_lazy(&self.path) {
+            Ok(loaded) => self.apply_loaded(loaded),
+            Err(err) => self.error = Some(err),
+        }
+    }
+
+    fn apply_loaded(&mut self, loaded: Loaded) {
+        self.encoding = loaded.encoding;
+        self.file = loaded.file;
+        self.identity = loaded.identity;
+        self.content = loaded.content;
+        self.error = None;
+    }
+
+    fn reload_sync_inner(&mut self) -> Result<(), String> {
+        let loaded = load_path(&self.path)?;
+        self.apply_loaded(loaded);
+        Ok(())
+    }
+
+    fn try_reload_sync_and_report(&mut self) -> bool {
+        let previous_error = self.error.clone();
+        match self.reload_sync_inner() {
+            Ok(()) => true,
+            Err(err) => {
+                self.error = Some(err);
+                previous_error != self.error
+            }
+        }
+    }
+
+    fn start_lazy_reload_and_report(&mut self) -> bool {
+        let previous_error = self.error.clone();
+        match load_path_lazy(&self.path) {
+            Ok(loaded) => {
+                self.apply_loaded(loaded);
+                true
+            }
+            Err(err) => {
+                self.error = Some(err);
+                previous_error != self.error
+            }
+        }
+    }
+}
+
+impl Plain {
+    fn ensure_block(
+        &mut self,
+        file: &mut File,
+        kind: EncodingKind,
+        block: usize,
+    ) -> Result<(), String> {
+        if self.cache.get(block).is_some() {
+            return Ok(());
+        }
+        let lines = self.read_block(file, kind, block)?;
+        self.cache.insert(block, lines);
+        Ok(())
+    }
+
+    fn read_block(
+        &mut self,
+        file: &mut File,
+        kind: EncodingKind,
+        block: usize,
+    ) -> Result<Vec<String>, String> {
+        let start = *self
+            .checkpoints
+            .get(block)
+            .ok_or_else(|| format!("missing checkpoint for block {block}"))?;
+        let end = self
+            .checkpoints
+            .get(block + 1)
+            .copied()
+            .unwrap_or(self.indexed_len);
+        if end < start {
+            return Err(format!("invalid block range {start}..{end}"));
+        }
+        let len =
+            usize::try_from(end - start).map_err(|_| "block too large to decode".to_owned())?;
+        let mut buffer = vec![0u8; len];
+        file.seek(SeekFrom::Start(start))
+            .map_err(|err| format!("seek failed: {err}"))?;
+        file.read_exact(&mut buffer)
+            .map_err(|err| format!("read failed: {err}"))?;
+        Ok(encoding::decode_lines(&buffer, kind))
+    }
+
+    fn extend(&mut self, file: &mut File, kind: EncodingKind, new_len: u64) -> Result<(), String> {
+        let old_len = self.indexed_len;
+        if new_len <= old_len {
+            return Ok(());
+        }
+
+        let original_checkpoints = self.checkpoints.len();
+        let old_unterminated = self.unterminated_last;
+        let width = encoding::newline_width(kind);
+        let mut count = self.line_count;
+        let mut skip_first_newline = old_unterminated;
+        let mut last_newline = None;
+
+        if !old_unterminated && count.is_multiple_of(CHECKPOINT_INTERVAL) {
+            push_checkpoint(&mut self.checkpoints, old_len);
+        }
+
+        let scan = encoding::for_each_newline(file, kind, old_len, new_len, |newline| {
+            last_newline = Some(newline);
+            let next_start = newline + width;
+            if skip_first_newline {
+                skip_first_newline = false;
+                if count.is_multiple_of(CHECKPOINT_INTERVAL) {
+                    push_checkpoint(&mut self.checkpoints, next_start);
+                }
+            } else {
+                count += 1;
+                if count.is_multiple_of(CHECKPOINT_INTERVAL) {
+                    push_checkpoint(&mut self.checkpoints, next_start);
+                }
+            }
+        });
+
+        if let Err(err) = scan {
+            self.checkpoints.truncate(original_checkpoints);
+            return Err(format!("read failed: {err}"));
+        }
+
+        let ends_with_newline = last_newline
+            .map(|offset| offset + width == new_len)
+            .unwrap_or(false);
+        if !(ends_with_newline || (old_unterminated && last_newline.is_none())) {
+            count += 1;
+        }
+
+        self.line_count = count;
+        self.indexed_len = new_len;
+        self.unterminated_last = count > 0 && !ends_with_newline;
+        self.cache.clear();
+        Ok(())
+    }
+}
+
+fn push_checkpoint(checkpoints: &mut Vec<u64>, offset: u64) {
+    if checkpoints.last().copied() != Some(offset) {
+        checkpoints.push(offset);
+    }
+}
+
+fn load_path(path: &Path) -> Result<Loaded, String> {
+    let mut file =
+        File::open(path).map_err(|err| format!("open {} failed: {err}", path.display()))?;
+    let metadata = file
+        .metadata()
+        .map_err(|err| format!("stat {} failed: {err}", path.display()))?;
+    let disk_len = metadata.len();
+
+    let sample =
+        read_sample(&mut file).map_err(|err| format!("read {} failed: {err}", path.display()))?;
+    let is_gzip =
+        has_gz_extension(path) || (sample.len() >= 2 && sample[0] == 0x1F && sample[1] == 0x8B);
+
+    let identity = Handle::from_file(
+        file.try_clone()
+            .map_err(|err| format!("clone {} failed: {err}", path.display()))?,
+    )
+    .map_err(|err| format!("identity {} failed: {err}", path.display()))?;
+
+    if is_gzip {
+        file.seek(SeekFrom::Start(0))
+            .map_err(|err| format!("seek {} failed: {err}", path.display()))?;
+        let mut compressed = Vec::new();
+        file.read_to_end(&mut compressed)
+            .map_err(|err| format!("read {} failed: {err}", path.display()))?;
+        let mut decoder = GzDecoder::new(&compressed[..]);
+        let mut decompressed = Vec::new();
+        decoder
+            .read_to_end(&mut decompressed)
+            .map_err(|err| format!("decompress {} failed: {err}", path.display()))?;
+
+        let sample_len = decompressed.len().min(encoding::SAMPLE_BYTES);
+        let kind = encoding::detect(&decompressed[..sample_len]);
+        let bom = encoding::bom_len(kind);
+        let lines = encoding::decode_lines_from_start(&decompressed, kind, bom);
+        let mtime = metadata.modified().ok();
+        return Ok(Loaded {
+            encoding: kind,
+            file,
+            identity,
+            content: Content::Gzip(Gzip {
+                lines,
+                disk_len,
+                mtime,
+            }),
+        });
+    }
+
+    let kind = encoding::detect(&sample);
+    let bom_len = (encoding::bom_len(kind) as u64).min(disk_len);
+    let (checkpoints, line_count, unterminated_last) =
+        build_index(&mut file, kind, bom_len, disk_len)
+            .map_err(|err| format!("index {} failed: {err}", path.display()))?;
+
+    Ok(Loaded {
+        encoding: kind,
+        file,
+        identity,
+        content: Content::Plain(Plain {
+            checkpoints,
+            line_count,
+            indexed_len: disk_len,
+            unterminated_last,
+            cache: BlockCache::default(),
+        }),
+    })
+}
+
+fn load_path_lazy(path: &Path) -> Result<Loaded, String> {
+    let mut file =
+        File::open(path).map_err(|err| format!("open {} failed: {err}", path.display()))?;
+    let metadata = file
+        .metadata()
+        .map_err(|err| format!("stat {} failed: {err}", path.display()))?;
+    let disk_len = metadata.len();
+
+    let sample =
+        read_sample(&mut file).map_err(|err| format!("read {} failed: {err}", path.display()))?;
+    let is_gzip =
+        has_gz_extension(path) || (sample.len() >= 2 && sample[0] == 0x1F && sample[1] == 0x8B);
+    if is_gzip {
+        return load_path(path);
+    }
+
+    let kind = encoding::detect(&sample);
+    let bom_len = (encoding::bom_len(kind) as u64).min(disk_len);
+    let identity = Handle::from_file(
+        file.try_clone()
+            .map_err(|err| format!("clone {} failed: {err}", path.display()))?,
+    )
+    .map_err(|err| format!("identity {} failed: {err}", path.display()))?;
+
+    let tail_lines = read_tail_preview(&mut file, kind, disk_len)
+        .map_err(|err| format!("read {} failed: {err}", path.display()))?;
+
+    let progress = Arc::new(AtomicU64::new(bom_len));
+    let (sender, receiver) = mpsc::channel::<IndexMessage>();
+    let thread_path = path.to_path_buf();
+    let thread_progress = Arc::clone(&progress);
+    let target_len = disk_len;
+    let spawn = std::thread::Builder::new()
+        .name("quacktail-index".to_owned())
+        .spawn(move || {
+            let result: IndexMessage = (|| -> Result<IndexOutcome, String> {
+                let mut index_file = File::open(&thread_path)
+                    .map_err(|err| format!("open {} failed: {err}", thread_path.display()))?;
+                let (checkpoints, line_count, unterminated_last) =
+                    build_index_observed(&mut index_file, kind, bom_len, target_len, |offset| {
+                        thread_progress.store(offset, Ordering::Relaxed);
+                    })
+                    .map_err(|err| format!("index {} failed: {err}", thread_path.display()))?;
+                Ok((checkpoints, line_count, unterminated_last, target_len))
+            })();
+            if result.is_ok() {
+                thread_progress.store(target_len, Ordering::Relaxed);
+            }
+            let _ = sender.send(result);
+        });
+    spawn.map_err(|err| format!("spawn indexer failed: {err}"))?;
+
+    Ok(Loaded {
+        encoding: kind,
+        file,
+        identity,
+        content: Content::Loading(Loading {
+            tail_lines,
+            file_len: disk_len,
+            target_len,
+            progress,
+            scanned_len: bom_len,
+            receiver,
+            failed: false,
+        }),
+    })
+}
+
+fn read_tail_preview(
+    file: &mut File,
+    kind: EncodingKind,
+    file_len: u64,
+) -> std::io::Result<Vec<String>> {
+    let bom = (encoding::bom_len(kind) as u64).min(file_len);
+    let content_len = file_len - bom;
+    let requested = content_len.min(TAIL_PREVIEW_BYTES as u64);
+    if requested == 0 {
+        return Ok(Vec::new());
+    }
+
+    let mut start = file_len - requested;
+    let mut read_len = requested;
+    if encoding::is_utf16(kind) && start > bom && !start.is_multiple_of(2) {
+        start -= 1;
+        read_len += 1;
+    }
+
+    let len = usize::try_from(read_len).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "tail preview too large")
+    })?;
+    let mut buffer = vec![0u8; len];
+    file.seek(SeekFrom::Start(start))?;
+    file.read_exact(&mut buffer)?;
+
+    let mut lines = encoding::decode_lines(&buffer, kind);
+    if start > bom && !lines.is_empty() {
+        lines.remove(0);
+    }
+    if lines.len() > TAIL_PREVIEW_LINES {
+        let keep_from = lines.len() - TAIL_PREVIEW_LINES;
+        lines = lines.split_off(keep_from);
+    }
+    Ok(lines)
+}
+
+fn read_sample(file: &mut File) -> std::io::Result<Vec<u8>> {
+    file.seek(SeekFrom::Start(0))?;
+    let mut sample = vec![0u8; encoding::SAMPLE_BYTES];
+    let mut filled = 0;
+    while filled < sample.len() {
+        let read = file.read(&mut sample[filled..])?;
+        if read == 0 {
+            break;
+        }
+        filled += read;
+    }
+    sample.truncate(filled);
+    Ok(sample)
+}
+
+fn build_index(
+    file: &mut File,
+    kind: EncodingKind,
+    start: u64,
+    len: u64,
+) -> std::io::Result<(Vec<u64>, usize, bool)> {
+    build_index_observed(file, kind, start, len, |_| {})
+}
+
+fn build_index_observed<F>(
+    file: &mut File,
+    kind: EncodingKind,
+    start: u64,
+    len: u64,
+    on_progress: F,
+) -> std::io::Result<(Vec<u64>, usize, bool)>
+where
+    F: FnMut(u64),
+{
+    let mut checkpoints = vec![start];
+    let mut line_count = 0usize;
+    let mut last_newline = None;
+    let width = encoding::newline_width(kind);
+
+    if start < len {
+        encoding::for_each_newline_with_progress(
+            file,
+            kind,
+            start,
+            len,
+            |newline| {
+                last_newline = Some(newline);
+                line_count += 1;
+                if line_count.is_multiple_of(CHECKPOINT_INTERVAL) {
+                    push_checkpoint(&mut checkpoints, newline + width);
+                }
+            },
+            on_progress,
+        )?;
+    }
+
+    let ends_with_newline = last_newline
+        .map(|offset| offset + width == len)
+        .unwrap_or(false);
+    if start < len && !ends_with_newline {
+        line_count += 1;
+    }
+
+    Ok((
+        checkpoints,
+        line_count,
+        line_count > 0 && !ends_with_newline,
+    ))
+}
+
+fn has_gz_extension(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    let bytes = name.as_bytes();
+    bytes.len() >= 3
+        && bytes[bytes.len() - 3] == b'.'
+        && bytes[bytes.len() - 2].eq_ignore_ascii_case(&b'g')
+        && bytes[bytes.len() - 1].eq_ignore_ascii_case(&b'z')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(tag: &str) -> TempDir {
+            let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0);
+            let path = std::env::temp_dir().join(format!(
+                "quacktail-engine-{}-{}-{}-{}",
+                tag,
+                std::process::id(),
+                nanos,
+                id
+            ));
+            fs::create_dir_all(&path).expect("create temp dir");
+            TempDir { path }
+        }
+
+        fn file(&self, name: &str) -> PathBuf {
+            self.path.join(name)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn append(path: &Path, bytes: &[u8]) {
+        let mut file = fs::OpenOptions::new()
+            .append(true)
+            .open(path)
+            .expect("open for append");
+        file.write_all(bytes).expect("append");
+        file.flush().expect("flush");
+    }
+
+    fn utf16_le(text: &str) -> Vec<u8> {
+        let mut out = vec![0xFF, 0xFE];
+        for unit in text.encode_utf16() {
+            out.extend_from_slice(&unit.to_le_bytes());
+        }
+        out
+    }
+
+    fn utf16_be(text: &str) -> Vec<u8> {
+        let mut out = vec![0xFE, 0xFF];
+        for unit in text.encode_utf16() {
+            out.extend_from_slice(&unit.to_be_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn plain_file_basic_and_crlf() {
+        let dir = TempDir::new("basic");
+        let path = dir.file("app.log");
+        fs::write(&path, b"first\r\nsecond\nthird").unwrap();
+
+        let mut log = LogFile::open(&path).unwrap();
+        let status = log.status();
+        assert_eq!(status.path, path);
+        assert_eq!(status.encoding, EncodingKind::Utf8);
+        assert_eq!(status.line_count, 3);
+        assert_eq!(status.size_bytes, 19);
+        assert!(!status.is_gzip);
+        assert_eq!(status.error, None);
+        assert_eq!(log.line_count(), 3);
+        assert_eq!(log.line(0).as_deref(), Some("first"));
+        assert_eq!(log.line(1).as_deref(), Some("second"));
+        assert_eq!(log.line(2).as_deref(), Some("third"));
+        assert_eq!(log.line(3), None);
+        assert_eq!(log.lines(0, 10), vec!["first", "second", "third"]);
+        assert_eq!(log.lines(1, 1), vec!["second"]);
+        assert!(log.lines(3, 5).is_empty());
+        assert!(!log.poll());
+    }
+
+    #[test]
+    fn plain_empty_and_bom_only() {
+        let dir = TempDir::new("empty");
+        let path = dir.file("empty.log");
+        fs::write(&path, b"").unwrap();
+        let mut log = LogFile::open(&path).unwrap();
+        assert_eq!(log.line_count(), 0);
+        assert_eq!(log.line(0), None);
+        assert!(log.lines(0, 4).is_empty());
+
+        let bom_path = dir.file("bom.log");
+        fs::write(&bom_path, [0xEF, 0xBB, 0xBF]).unwrap();
+        let mut bom_log = LogFile::open(&bom_path).unwrap();
+        assert_eq!(bom_log.status().encoding, EncodingKind::Utf8Bom);
+        assert_eq!(bom_log.line_count(), 0);
+        assert!(bom_log.lines(0, 4).is_empty());
+    }
+
+    #[test]
+    fn random_access_across_checkpoints() {
+        let dir = TempDir::new("random");
+        let path = dir.file("many.log");
+        let count = 3500usize;
+        let mut content = String::new();
+        for i in 0..count {
+            content.push_str(&format!("line-{i}\n"));
+        }
+        fs::write(&path, &content).unwrap();
+
+        let mut log = LogFile::open(&path).unwrap();
+        assert_eq!(log.line_count(), count);
+        assert_eq!(log.line(0).as_deref(), Some("line-0"));
+        assert_eq!(log.line(1023).as_deref(), Some("line-1023"));
+        assert_eq!(log.line(1024).as_deref(), Some("line-1024"));
+        assert_eq!(log.line(2999).as_deref(), Some("line-2999"));
+        assert_eq!(log.line(3499).as_deref(), Some("line-3499"));
+        assert_eq!(log.line(3500), None);
+
+        let window = log.lines(2040, 20);
+        assert_eq!(window.len(), 20);
+        assert_eq!(window[0], "line-2040");
+        assert_eq!(window[19], "line-2059");
+
+        let tail = log.lines(3488, 100);
+        assert_eq!(tail.len(), 12);
+        assert_eq!(tail[0], "line-3488");
+        assert_eq!(tail[11], "line-3499");
+    }
+
+    #[test]
+    fn append_lines_and_partial_line() {
+        let dir = TempDir::new("append");
+        let path = dir.file("follow.log");
+        fs::write(&path, b"one\ntwo\n").unwrap();
+
+        let mut log = LogFile::open(&path).unwrap();
+        assert_eq!(log.line_count(), 2);
+        assert!(!log.poll());
+
+        append(&path, b"three\nfour");
+        assert!(log.poll());
+        assert_eq!(log.line_count(), 4);
+        assert_eq!(log.status().size_bytes, 18);
+        assert_eq!(log.lines(0, 10), vec!["one", "two", "three", "four"]);
+        assert!(!log.poll());
+
+        // Extend the unterminated last line; the cached block must be invalidated.
+        assert_eq!(log.line(3).as_deref(), Some("four"));
+        append(&path, b" five");
+        assert!(log.poll());
+        assert_eq!(log.line_count(), 4);
+        assert_eq!(log.line(3).as_deref(), Some("four five"));
+        assert!(!log.poll());
+
+        // Complete the last line and add another one.
+        append(&path, b"\nsix\n");
+        assert!(log.poll());
+        assert_eq!(log.line_count(), 5);
+        assert_eq!(log.lines(2, 10), vec!["three", "four five", "six"]);
+        assert_eq!(log.line(4).as_deref(), Some("six"));
+
+        // Append to a file that ended with a newline starts a new line.
+        append(&path, b"seven");
+        assert!(log.poll());
+        assert_eq!(log.line_count(), 6);
+        assert_eq!(log.line(5).as_deref(), Some("seven"));
+    }
+
+    #[test]
+    fn append_crosses_checkpoint_boundary() {
+        let dir = TempDir::new("boundary");
+        let path = dir.file("boundary.log");
+        let mut content = String::new();
+        for i in 0..1023 {
+            content.push_str(&format!("{i}\n"));
+        }
+        fs::write(&path, content).unwrap();
+
+        let mut log = LogFile::open(&path).unwrap();
+        assert_eq!(log.line_count(), 1023);
+        append(&path, b"1023\n");
+        assert!(log.poll());
+        assert_eq!(log.line_count(), 1024);
+        assert_eq!(log.line(1023).as_deref(), Some("1023"));
+        append(&path, b"1024\n");
+        assert!(log.poll());
+        assert_eq!(log.line_count(), 1025);
+        assert_eq!(log.line(1024).as_deref(), Some("1024"));
+        assert_eq!(log.line(1023).as_deref(), Some("1023"));
+    }
+
+    #[test]
+    fn truncation_reloads() {
+        let dir = TempDir::new("truncate");
+        let path = dir.file("truncate.log");
+        fs::write(&path, b"alpha\nbeta\ngamma\ndelta\n").unwrap();
+
+        let mut log = LogFile::open(&path).unwrap();
+        assert_eq!(log.line_count(), 4);
+        assert!(!log.poll());
+
+        fs::write(&path, b"new\n").unwrap();
+        assert!(log.poll());
+        assert_eq!(log.line_count(), 1);
+        assert_eq!(log.status().size_bytes, 4);
+        assert_eq!(log.line(0).as_deref(), Some("new"));
+        assert_eq!(log.line(1), None);
+        assert!(!log.poll());
+    }
+
+    #[test]
+    fn rotation_reloads_new_file() {
+        let dir = TempDir::new("rotate");
+        let path = dir.file("rotate.log");
+        fs::write(&path, b"old-one\nold-two\n").unwrap();
+
+        let mut log = LogFile::open(&path).unwrap();
+        assert_eq!(log.lines(0, 5), vec!["old-one", "old-two"]);
+
+        let moved = dir.file("rotate.log.1");
+        fs::rename(&path, &moved).unwrap();
+        fs::write(&path, b"new-one\nnew-two\nnew-three\n").unwrap();
+
+        assert!(log.poll());
+        assert_eq!(log.line_count(), 3);
+        assert_eq!(log.lines(0, 5), vec!["new-one", "new-two", "new-three"]);
+        assert!(!log.poll());
+
+        // The renamed file is still available through a fresh open.
+        let old_log = LogFile::open(&moved).unwrap();
+        assert_eq!(old_log.line_count(), 2);
+    }
+
+    #[test]
+    fn missing_file_transitions_and_recovery() {
+        let dir = TempDir::new("missing");
+        let path = dir.file("gone.log");
+        fs::write(&path, b"kept\n").unwrap();
+
+        let mut log = LogFile::open(&path).unwrap();
+        assert_eq!(log.line(0).as_deref(), Some("kept"));
+
+        fs::remove_file(&path).unwrap();
+        assert!(log.poll());
+        assert!(log.status().error.is_some());
+        assert_eq!(log.line_count(), 1);
+        assert_eq!(log.line(0).as_deref(), Some("kept"));
+        assert!(!log.poll());
+
+        fs::write(&path, b"recovered\nsecond\n").unwrap();
+        assert!(log.poll());
+        assert_eq!(log.status().error, None);
+        assert_eq!(log.line_count(), 2);
+        assert_eq!(log.line(1).as_deref(), Some("second"));
+        assert!(!log.poll());
+    }
+
+    #[test]
+    fn gzip_snapshot_and_reload() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+
+        let dir = TempDir::new("gzip");
+        let path = dir.file("archive.gz");
+
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(b"first\r\nsecond\n").unwrap();
+        let compressed = encoder.finish().unwrap();
+        fs::write(&path, &compressed).unwrap();
+
+        let mut log = LogFile::open(&path).unwrap();
+        let status = log.status();
+        assert!(status.is_gzip);
+        assert_eq!(status.encoding, EncodingKind::Utf8);
+        assert_eq!(status.line_count, 2);
+        assert_eq!(status.size_bytes, compressed.len() as u64);
+        assert_eq!(log.line_count(), 2);
+        assert_eq!(log.line(0).as_deref(), Some("first"));
+        assert_eq!(log.line(1).as_deref(), Some("second"));
+        assert_eq!(log.lines(0, 5), vec!["first", "second"]);
+        assert!(!log.poll());
+
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder
+            .write_all(b"replacement line one\nreplacement line two\n")
+            .unwrap();
+        let second = encoder.finish().unwrap();
+        fs::write(&path, &second).unwrap();
+        assert!(log.poll());
+        assert_eq!(log.line_count(), 2);
+        assert_eq!(log.line(0).as_deref(), Some("replacement line one"));
+        assert_eq!(log.line(1).as_deref(), Some("replacement line two"));
+        assert_eq!(log.status().size_bytes, second.len() as u64);
+        assert!(!log.poll());
+    }
+
+    #[test]
+    fn gzip_detected_by_magic_without_extension() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+
+        let dir = TempDir::new("gzip-magic");
+        let path = dir.file("payload.bin");
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(b"magic\n").unwrap();
+        let compressed = encoder.finish().unwrap();
+        fs::write(&path, compressed).unwrap();
+
+        let mut log = LogFile::open(&path).unwrap();
+        assert!(log.status().is_gzip);
+        assert_eq!(log.line(0).as_deref(), Some("magic"));
+    }
+
+    #[test]
+    fn encoding_utf8_without_bom() {
+        let dir = TempDir::new("enc-utf8");
+        let path = dir.file("utf8.log");
+        fs::write(&path, "héllo\nwörld\n".as_bytes()).unwrap();
+
+        let mut log = LogFile::open(&path).unwrap();
+        assert_eq!(log.status().encoding, EncodingKind::Utf8);
+        assert_eq!(log.status().encoding.label(), "UTF-8");
+        assert_eq!(log.line(0).as_deref(), Some("héllo"));
+        assert_eq!(log.line(1).as_deref(), Some("wörld"));
+    }
+
+    #[test]
+    fn encoding_utf8_bom() {
+        let dir = TempDir::new("enc-utf8-bom");
+        let path = dir.file("bom.log");
+        let mut bytes = vec![0xEF, 0xBB, 0xBF];
+        bytes.extend_from_slice("bom line\r\nsecond".as_bytes());
+        fs::write(&path, bytes).unwrap();
+
+        let mut log = LogFile::open(&path).unwrap();
+        assert_eq!(log.status().encoding, EncodingKind::Utf8Bom);
+        assert_eq!(log.line_count(), 2);
+        assert_eq!(log.line(0).as_deref(), Some("bom line"));
+        assert_eq!(log.line(1).as_deref(), Some("second"));
+    }
+
+    #[test]
+    fn encoding_utf16_le_bom() {
+        let dir = TempDir::new("enc-utf16le");
+        let path = dir.file("le.log");
+        fs::write(&path, utf16_le("alpha\r\nbeta\nγ")).unwrap();
+
+        let mut log = LogFile::open(&path).unwrap();
+        assert_eq!(log.status().encoding, EncodingKind::Utf16Le);
+        assert_eq!(log.status().encoding.label(), "UTF-16 LE");
+        assert_eq!(log.line_count(), 3);
+        assert_eq!(log.line(0).as_deref(), Some("alpha"));
+        assert_eq!(log.line(1).as_deref(), Some("beta"));
+        assert_eq!(log.line(2).as_deref(), Some("γ"));
+        assert_eq!(log.lines(0, 10), vec!["alpha", "beta", "γ"]);
+
+        let fragment = utf16_le("\r\nδ");
+        append(&path, &fragment[2..]);
+        assert!(log.poll());
+        assert_eq!(log.line_count(), 4);
+        assert_eq!(log.line(2).as_deref(), Some("γ"));
+        assert_eq!(log.line(3).as_deref(), Some("δ"));
+    }
+
+    #[test]
+    fn encoding_utf16_be_bom() {
+        let dir = TempDir::new("enc-utf16be");
+        let path = dir.file("be.log");
+        fs::write(&path, utf16_be("one\ntwo\r\nthree\n")).unwrap();
+
+        let mut log = LogFile::open(&path).unwrap();
+        assert_eq!(log.status().encoding, EncodingKind::Utf16Be);
+        assert_eq!(log.status().encoding.label(), "UTF-16 BE");
+        assert_eq!(log.line_count(), 3);
+        assert_eq!(log.line(0).as_deref(), Some("one"));
+        assert_eq!(log.line(1).as_deref(), Some("two"));
+        assert_eq!(log.line(2).as_deref(), Some("three"));
+    }
+
+    #[test]
+    fn encoding_invalid_utf8_falls_back_to_windows_1252() {
+        let dir = TempDir::new("enc-1252");
+        let path = dir.file("cp1252.log");
+        fs::write(&path, b"caf\xe9\nna\xefve\n").unwrap();
+
+        let mut log = LogFile::open(&path).unwrap();
+        assert_eq!(log.status().encoding, EncodingKind::Windows1252);
+        assert_eq!(log.status().encoding.label(), "Windows-1252");
+        assert_eq!(log.line_count(), 2);
+        assert_eq!(log.line(0).as_deref(), Some("café"));
+        assert_eq!(log.line(1).as_deref(), Some("naïve"));
+    }
+
+    #[test]
+    fn reload_redetects_encoding() {
+        let dir = TempDir::new("reload");
+        let path = dir.file("reload.log");
+        fs::write(&path, b"ascii\n").unwrap();
+
+        let mut log = LogFile::open(&path).unwrap();
+        assert_eq!(log.status().encoding, EncodingKind::Utf8);
+        assert_eq!(log.line(0).as_deref(), Some("ascii"));
+
+        fs::write(&path, utf16_le("new\ncontent\n")).unwrap();
+        log.reload();
+        assert_eq!(log.status().error, None);
+        assert_eq!(log.status().encoding, EncodingKind::Utf16Le);
+        assert_eq!(log.line_count(), 2);
+        assert_eq!(log.line(0).as_deref(), Some("new"));
+        assert_eq!(log.line(1).as_deref(), Some("content"));
+    }
+
+    #[test]
+    fn reload_failure_keeps_old_content() {
+        let dir = TempDir::new("reload-fail");
+        let path = dir.file("keep.log");
+        fs::write(&path, b"original\n").unwrap();
+
+        let mut log = LogFile::open(&path).unwrap();
+        fs::remove_file(&path).unwrap();
+        log.reload();
+        assert!(log.status().error.is_some());
+        assert_eq!(log.line_count(), 1);
+        assert_eq!(log.line(0).as_deref(), Some("original"));
+    }
+
+    fn wait_until_indexed(log: &mut LogFile) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while log.is_indexing() {
+            assert!(
+                Instant::now() < deadline,
+                "background indexing did not finish"
+            );
+            log.poll();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn lazy_open_preview_and_background_index() {
+        let dir = TempDir::new("lazy-big");
+        let path = dir.file("big.log");
+        let total = 3500usize;
+        let mut content = String::new();
+        let mut expected = Vec::with_capacity(total);
+        for i in 0..total {
+            let line = format!("line-{i:05}-{}", "x".repeat(70));
+            content.push_str(&line);
+            content.push('\n');
+            expected.push(line);
+        }
+        assert!(content.len() > TAIL_PREVIEW_BYTES);
+        fs::write(&path, &content).unwrap();
+
+        let mut log = LogFile::open_lazy(&path).unwrap();
+        assert!(log.is_indexing());
+        assert_eq!(log.line_count(), TAIL_PREVIEW_LINES);
+        assert_eq!(log.lines(0, TAIL_PREVIEW_LINES), expected[total - 200..]);
+        assert_eq!(log.line(199), Some(expected[total - 1].clone()));
+        assert_eq!(log.line(200), None);
+        let status = log.status();
+        assert!(status.indexing);
+        assert!((0.0..=1.0).contains(&status.index_progress));
+        assert_eq!(status.line_count, TAIL_PREVIEW_LINES);
+        assert_eq!(status.size_bytes, content.len() as u64);
+        assert!(!status.is_gzip);
+
+        wait_until_indexed(&mut log);
+        assert!(!log.is_indexing());
+        assert_eq!(log.line_count(), total);
+        assert!(!log.status().indexing);
+        assert_eq!(log.index_progress(), 1.0);
+        assert_eq!(log.line(0).as_deref(), Some(expected[0].as_str()));
+        assert_eq!(log.line(1023), Some(expected[1023].clone()));
+        assert_eq!(log.line(2048), Some(expected[2048].clone()));
+        assert_eq!(log.line(3499), Some(expected[3499].clone()));
+        assert_eq!(log.line(3500), None);
+        assert_eq!(log.lines(1500, 5), expected[1500..1505]);
+    }
+
+    #[test]
+    fn lazy_open_append_after_indexing() {
+        let dir = TempDir::new("lazy-append");
+        let path = dir.file("append.log");
+        fs::write(&path, b"a\nb\n").unwrap();
+
+        let mut log = LogFile::open_lazy(&path).unwrap();
+        wait_until_indexed(&mut log);
+        assert_eq!(log.line_count(), 2);
+        assert_eq!(log.lines(0, 5), vec!["a", "b"]);
+
+        append(&path, b"c\nd\n");
+        assert!(log.poll());
+        assert_eq!(log.line_count(), 4);
+        assert_eq!(log.lines(0, 5), vec!["a", "b", "c", "d"]);
+        assert!(!log.poll());
+    }
+
+    #[test]
+    fn lazy_open_append_during_loading_is_picked_up() {
+        let dir = TempDir::new("lazy-append-loading");
+        let path = dir.file("loading.log");
+        let mut content = String::new();
+        for i in 0..5000 {
+            content.push_str(&format!("row-{i}\n"));
+        }
+        fs::write(&path, content).unwrap();
+
+        let mut log = LogFile::open_lazy(&path).unwrap();
+        assert!(log.is_indexing());
+        append(&path, b"tail-one\ntail-two\n");
+        wait_until_indexed(&mut log);
+        assert_eq!(log.line_count(), 5002);
+        assert_eq!(log.line(4999).as_deref(), Some("row-4999"));
+        assert_eq!(log.line(5000).as_deref(), Some("tail-one"));
+        assert_eq!(log.line(5001).as_deref(), Some("tail-two"));
+        assert_eq!(log.line(5002), None);
+    }
+
+    #[test]
+    fn lazy_open_rotation_while_loading_and_after() {
+        let dir = TempDir::new("lazy-rotate");
+        let path = dir.file("rotate.log");
+        fs::write(&path, b"old-one\nold-two\n").unwrap();
+
+        let mut log = LogFile::open_lazy(&path).unwrap();
+        let moved = dir.file("rotate.log.1");
+        fs::rename(&path, &moved).unwrap();
+        fs::write(&path, b"new-one\nnew-two\nnew-three\n").unwrap();
+        assert!(log.poll());
+        wait_until_indexed(&mut log);
+        assert_eq!(log.line_count(), 3);
+        assert_eq!(log.lines(0, 5), vec!["new-one", "new-two", "new-three"]);
+
+        let moved_again = dir.file("rotate.log.2");
+        fs::rename(&path, &moved_again).unwrap();
+        fs::write(&path, b"final-one\nfinal-two\n").unwrap();
+        assert!(log.poll());
+        wait_until_indexed(&mut log);
+        assert_eq!(log.line_count(), 2);
+        assert_eq!(log.lines(0, 5), vec!["final-one", "final-two"]);
+    }
+
+    #[test]
+    fn lazy_open_gzip_snapshot() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+
+        let dir = TempDir::new("lazy-gzip");
+        let path = dir.file("snapshot.gz");
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(b"g-one\r\ng-two\n").unwrap();
+        let compressed = encoder.finish().unwrap();
+        fs::write(&path, compressed).unwrap();
+
+        let mut log = LogFile::open_lazy(&path).unwrap();
+        assert!(!log.is_indexing());
+        assert_eq!(log.index_progress(), 1.0);
+        assert!(!log.status().indexing);
+        assert!(log.status().is_gzip);
+        assert_eq!(log.line_count(), 2);
+        assert_eq!(log.lines(0, 5), vec!["g-one", "g-two"]);
+        assert!(!log.poll());
+    }
+
+    #[test]
+    fn reload_starts_lazy_indexing() {
+        let dir = TempDir::new("lazy-reload");
+        let path = dir.file("reload.log");
+        let total = 3500usize;
+        let mut content = String::new();
+        let mut expected = Vec::with_capacity(total);
+        for i in 0..total {
+            let line = format!("reload-{i:05}-{}", "y".repeat(70));
+            content.push_str(&line);
+            content.push('\n');
+            expected.push(line);
+        }
+        assert!(content.len() > TAIL_PREVIEW_BYTES);
+        fs::write(&path, &content).unwrap();
+
+        let mut log = LogFile::open(&path).unwrap();
+        assert!(!log.is_indexing());
+        assert_eq!(log.line_count(), total);
+
+        log.reload();
+        assert!(log.is_indexing());
+        assert_eq!(log.line_count(), TAIL_PREVIEW_LINES);
+        assert_eq!(log.line(0).as_deref(), Some(expected[total - 200].as_str()));
+        assert_eq!(log.line(199).as_deref(), Some(expected[total - 1].as_str()));
+        wait_until_indexed(&mut log);
+        assert_eq!(log.line_count(), total);
+        assert_eq!(log.line(3499).as_deref(), Some(expected[3499].as_str()));
+        assert_eq!(log.index_progress(), 1.0);
     }
 }
