@@ -31,7 +31,6 @@ namespace QuackTail
             this.labelProductName.Text = AssemblyProduct;
             this.labelVersion.Text = String.Format("Version {0}", AssemblyVersion) + " (" + Environment.Version + ")";
             this.labelCopyright.Text = AssemblyCopyright;
-            this.labelCompanyName.Text = AssemblyCompany;
             this.textBoxDescription.Text = AssemblyDescription;
 
             this.logoPictureBox.Image = new Icon(Properties.Resources.AppIcon, new Size(64, 64)).ToBitmap();
@@ -104,23 +103,6 @@ namespace QuackTail
             }
         }
 
-        public string AssemblyCompany
-        {
-            get
-            {
-                object[] attributes = Assembly.GetExecutingAssembly().GetCustomAttributes(typeof(AssemblyCompanyAttribute), false);
-                if (attributes.Length == 0)
-                {
-                    return "";
-                }
-                return ((AssemblyCompanyAttribute)attributes[0]).Company;
-            }
-        }
         #endregion
-
-        private void labelCompanyName_LinkClicked(object sender, LinkLabelLinkClickedEventArgs e)
-        {
-            System.Diagnostics.Process.Start("http://" + this.labelCompanyName.Text);
-        }
     }
 }

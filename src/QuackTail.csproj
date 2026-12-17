@@ -15,7 +15,7 @@
     <Company>QuackTail</Company>
     <Authors>Rolf Kristensen (SnakeTail); quack79 (QuackTail)</Authors>
     <CurrentYear>$([System.DateTime]::Now.ToString(yyyy))</CurrentYear>
-    <Copyright>Copyright (c) 2015-$(CurrentYear) - http://snakenest.com/snaketail/ - QuackTail fork: https://github.com/quack79/quacktail</Copyright>
+    <Copyright>Copyright (c) 2015-$(CurrentYear) Rolf Kristensen (SnakeTail) - http://snakenest.com/snaketail/&#10;QuackTail Copyright (c) 2026 quack79 - https://github.com/quack79/quacktail</Copyright>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <ProjectGuid>{003BAF38-EE59-46AB-A90E-46B51791CDEA}</ProjectGuid>
     <ApplicationIcon>Icons\QuackTail.ico</ApplicationIcon>
