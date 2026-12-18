@@ -1,5 +1,7 @@
 use std::fmt::Write as _;
 use std::path::PathBuf;
+use std::sync::mpsc::{self, TryRecvError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
@@ -128,6 +130,11 @@ impl Tab {
     }
 }
 
+struct OpenDialog {
+    receiver: mpsc::Receiver<Option<PathBuf>>,
+    thread: JoinHandle<()>,
+}
+
 pub struct QuacktailApp {
     tabs: Vec<Tab>,
     active: Option<usize>,
@@ -139,6 +146,7 @@ pub struct QuacktailApp {
     show_highlight_editor: bool,
     open_error: Option<String>,
     timing: Option<TimingState>,
+    open_dialog: Option<OpenDialog>,
 }
 
 impl QuacktailApp {
@@ -168,6 +176,7 @@ impl QuacktailApp {
             show_highlight_editor: false,
             open_error: None,
             timing: None,
+            open_dialog: None,
         }
     }
 
@@ -241,8 +250,47 @@ impl QuacktailApp {
         }
     }
 
-    fn pick_and_open(&mut self) {
-        if let Some(path) = rfd::FileDialog::new().pick_file() {
+    fn pick_and_open(&mut self, ctx: &egui::Context) {
+        if self.open_dialog.is_some() {
+            return;
+        }
+        // Create the dialog future on the UI thread (required for the macOS modal);
+        // only polling and awaiting it happens on the worker thread.
+        let dialog = rfd::AsyncFileDialog::new().pick_file();
+        let (sender, receiver) = mpsc::channel();
+        let repaint_ctx = ctx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("quacktail-open-dialog".to_owned())
+            .spawn(move || {
+                let chosen = pollster::block_on(dialog);
+                let path = chosen.as_ref().map(|handle| handle.path().to_path_buf());
+                drop(chosen);
+                let _ = sender.send(path);
+                repaint_ctx.request_repaint();
+            });
+        match spawned {
+            Ok(thread) => {
+                self.open_dialog = Some(OpenDialog { receiver, thread });
+            }
+            Err(error) => {
+                self.open_error = Some(format!("Could not open file dialog: {error}"));
+            }
+        }
+    }
+
+    fn poll_open_dialog(&mut self) {
+        let Some(dialog) = self.open_dialog.as_mut() else {
+            return;
+        };
+        let result = match dialog.receiver.try_recv() {
+            Ok(result) => result,
+            Err(TryRecvError::Empty) => return,
+            Err(TryRecvError::Disconnected) => None,
+        };
+        if let Some(dialog) = self.open_dialog.take() {
+            let _ = dialog.thread.join();
+        }
+        if let Some(path) = result {
             self.open_path(path);
         }
     }
@@ -314,7 +362,7 @@ impl QuacktailApp {
             self.close_tab(index);
         }
         if open {
-            self.pick_and_open();
+            self.pick_and_open(ui.ctx());
         }
     }
 
@@ -958,6 +1006,7 @@ impl eframe::App for QuacktailApp {
             }
         }
         let ctx = ui.ctx().clone();
+        self.poll_open_dialog();
 
         for tab in &mut self.tabs {
             let was_indexing = tab.log.is_indexing();
@@ -1103,7 +1152,7 @@ impl eframe::App for QuacktailApp {
             self.show_highlight_editor = true;
         }
         if open_requested {
-            self.pick_and_open();
+            self.pick_and_open(&ctx);
         }
         if close_requested {
             self.close_active_tab();
