@@ -13,6 +13,8 @@ use crate::ui::{format_thousands, UiState};
 
 pub(crate) const OPEN_FIND: ActionId = ActionId("find.open");
 pub(crate) const OPEN_GOTO: ActionId = ActionId("find.goto");
+pub(crate) const FIND_NEXT: ActionId = ActionId("find.next");
+pub(crate) const FIND_PREVIOUS: ActionId = ActionId("find.previous");
 /// Only repaint periodically while a search reports progress.
 pub(crate) const SEARCH_REPAINT_INTERVAL: Duration = Duration::from_millis(50);
 
@@ -41,18 +43,61 @@ pub(crate) fn register(registry: &mut ActionRegistry) {
         },
         menu: Some(MenuPlacement::new(Menu::View, 50)),
     });
+    registry.register(Action {
+        id: FIND_NEXT,
+        label: "Find next",
+        shortcut: Some(Shortcut::new(Modifiers::NONE, Key::F3)),
+        enabled: |state| state.active.is_some(),
+        run: |state| find_again(state, SearchDirection::Forward),
+        menu: Some(MenuPlacement::new(Menu::View, 42)),
+    });
+    registry.register(Action {
+        id: FIND_PREVIOUS,
+        label: "Find previous",
+        shortcut: Some(Shortcut::new(Modifiers::SHIFT, Key::F3)),
+        enabled: |state| state.active.is_some(),
+        run: |state| find_again(state, SearchDirection::Backward),
+        menu: Some(MenuPlacement::new(Menu::View, 44)),
+    });
 }
 
-#[derive(Default)]
+fn find_again(state: &mut UiState, direction: SearchDirection) {
+    let Some(tab) = state.active_tab_mut() else {
+        return;
+    };
+    if tab.find.search.query.is_empty() {
+        open_find(tab);
+    } else {
+        perform_search(tab, direction);
+    }
+}
+
 pub(crate) struct SearchState {
     pub(crate) open: bool,
     pub(crate) query: String,
     pub(crate) match_case: bool,
+    pub(crate) wrap: bool,
     pub(crate) focus_requested: bool,
     pub(crate) last_hit: Option<usize>,
     pub(crate) job: Option<SearchJob>,
     pub(crate) status: Option<String>,
     pub(crate) status_is_error: bool,
+}
+
+impl Default for SearchState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            query: String::new(),
+            match_case: false,
+            wrap: true,
+            focus_requested: false,
+            last_hit: None,
+            job: None,
+            status: None,
+            status_is_error: false,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -107,8 +152,18 @@ pub(crate) fn find_bar_ui(ui: &mut Ui, state: &mut UiState) {
             tab.find.search.status_is_error = false;
         }
         if ui
-            .checkbox(&mut tab.find.search.match_case, "Aa")
+            .checkbox(&mut tab.find.search.match_case, "Match case")
             .on_hover_text("Case sensitive")
+            .changed()
+        {
+            tab.find.search.job = None;
+            tab.find.search.last_hit = None;
+            tab.find.search.status = None;
+            tab.find.search.status_is_error = false;
+        }
+        if ui
+            .checkbox(&mut tab.find.search.wrap, "Wrap")
+            .on_hover_text("Wrap around at the start/end of the file")
             .changed()
         {
             tab.find.search.job = None;
@@ -268,7 +323,7 @@ pub(crate) fn poll_search_jobs(tabs: &mut [Tab]) {
                 }
                 None => {
                     tab.find.search.last_hit = None;
-                    tab.find.search.status = Some("No matches".to_owned());
+                    tab.find.search.status = Some("Not found".to_owned());
                     tab.find.search.status_is_error = true;
                 }
             }
@@ -299,14 +354,14 @@ fn perform_search(tab: &mut Tab, direction: SearchDirection) {
     }
     let line_count = tab.log.line_count();
     if line_count == 0 {
-        search.status = Some("No matches".to_owned());
+        search.status = Some("Not found".to_owned());
         search.status_is_error = true;
         search.last_hit = None;
         return;
     }
 
     let current = search.last_hit.filter(|&hit| hit < line_count);
-    match SearchJob::start(&tab.log, query, current, line_count, direction) {
+    match SearchJob::start(&tab.log, query, current, line_count, direction, search.wrap) {
         Ok(job) => {
             search.job = Some(job);
             search.status = Some("Searching… 0%".to_owned());

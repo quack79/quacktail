@@ -183,14 +183,16 @@ pub struct SearchJob {
 
 impl SearchJob {
     /// Starts searching a snapshot reader for `log`. The scan starts after the
-    /// current hit (or at the edge of the file when there is none) and wraps once
-    /// if the primary scan misses, matching the UI's find-next semantics.
+    /// current hit (or at the edge of the file when there is none) and, when
+    /// `wrap` is true, wraps once if the primary scan misses, matching the UI's
+    /// find-next semantics.
     pub fn start(
         log: &LogFile,
         query: SearchQuery,
         current: Option<usize>,
         line_count: usize,
         direction: SearchDirection,
+        wrap: bool,
     ) -> Result<SearchJob, String> {
         let mut reader = log.clone_for_search()?;
         let matcher = LineMatcher::new(&query);
@@ -207,10 +209,16 @@ impl SearchJob {
                 None => (line_count.saturating_sub(1), false),
             },
         };
-        let wrap_possible = current.is_some() && !wrapping && line_count > 0;
-        let primary_lines = match direction {
-            SearchDirection::Forward => line_count.saturating_sub(start),
-            SearchDirection::Backward => start.saturating_add(1).min(line_count),
+        // At the edge of the file with wrap off there is nothing left to scan.
+        let exhausted = wrapping && !wrap;
+        let wrap_possible = wrap && current.is_some() && !wrapping && line_count > 0;
+        let primary_lines = if exhausted {
+            0
+        } else {
+            match direction {
+                SearchDirection::Forward => line_count.saturating_sub(start),
+                SearchDirection::Backward => start.saturating_add(1).min(line_count),
+            }
         };
         let total_lines = primary_lines + if wrap_possible { line_count } else { 0 };
 
@@ -220,6 +228,8 @@ impl SearchJob {
             direction,
             current,
             wrapping,
+            wrap,
+            exhausted,
         };
         let cancel = Arc::new(AtomicBool::new(false));
         let progress = Arc::new(AtomicU64::new(0));
@@ -313,6 +323,8 @@ struct SearchSpec {
     direction: SearchDirection,
     current: Option<usize>,
     wrapping: bool,
+    wrap: bool,
+    exhausted: bool,
 }
 
 fn run_search(
@@ -328,8 +340,10 @@ fn run_search(
         direction,
         current,
         wrapping,
+        wrap,
+        exhausted,
     } = *spec;
-    if cancel.load(Ordering::Relaxed) {
+    if exhausted || cancel.load(Ordering::Relaxed) {
         return SearchOutcome {
             hit: None,
             wrapped: false,
@@ -354,7 +368,7 @@ fn run_search(
     let hit = match primary_hit {
         Some(hit) => Some(hit),
         None => {
-            if current.is_some() && !wrapping && line_count > 0 {
+            if wrap && current.is_some() && !wrapping && line_count > 0 {
                 if cancel.load(Ordering::Relaxed) {
                     return SearchOutcome {
                         hit: None,
@@ -776,6 +790,7 @@ mod tests {
             None,
             5,
             SearchDirection::Forward,
+            true,
         )
         .unwrap();
         assert_eq!(
@@ -794,6 +809,7 @@ mod tests {
             Some(0),
             5,
             SearchDirection::Forward,
+            true,
         )
         .unwrap();
         assert_eq!(
@@ -811,6 +827,7 @@ mod tests {
             Some(4),
             5,
             SearchDirection::Forward,
+            true,
         )
         .unwrap();
         assert_eq!(
@@ -828,6 +845,7 @@ mod tests {
             Some(3),
             5,
             SearchDirection::Forward,
+            true,
         )
         .unwrap();
         assert_eq!(
@@ -845,6 +863,7 @@ mod tests {
             Some(0),
             5,
             SearchDirection::Backward,
+            true,
         )
         .unwrap();
         assert_eq!(
@@ -862,6 +881,7 @@ mod tests {
             None,
             5,
             SearchDirection::Backward,
+            true,
         )
         .unwrap();
         assert_eq!(
@@ -878,6 +898,7 @@ mod tests {
             Some(0),
             5,
             SearchDirection::Forward,
+            true,
         )
         .unwrap();
         assert_eq!(
@@ -895,6 +916,101 @@ mod tests {
             finish_job(&mut job),
             SearchOutcome {
                 hit: None,
+                wrapped: false
+            }
+        );
+    }
+
+    #[test]
+    fn background_search_without_wrap_stops_at_file_edges() {
+        let temp = TempLog::new(SAMPLE);
+        let log = temp.open();
+
+        // Forward from the last line with wrap off finds nothing.
+        let mut job = SearchJob::start(
+            &log,
+            query("alpha", false),
+            Some(4),
+            5,
+            SearchDirection::Forward,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            finish_job(&mut job),
+            SearchOutcome {
+                hit: None,
+                wrapped: false
+            }
+        );
+        assert_eq!(job.progress(), 1.0);
+
+        // Backward from the first line with wrap off finds nothing.
+        let mut job = SearchJob::start(
+            &log,
+            query("alpha", false),
+            Some(0),
+            5,
+            SearchDirection::Backward,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            finish_job(&mut job),
+            SearchOutcome {
+                hit: None,
+                wrapped: false
+            }
+        );
+
+        // A primary miss does not wrap when wrap is off.
+        let mut job = SearchJob::start(
+            &log,
+            query("beta", true),
+            Some(3),
+            5,
+            SearchDirection::Forward,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            finish_job(&mut job),
+            SearchOutcome {
+                hit: None,
+                wrapped: false
+            }
+        );
+
+        // Primary scans still work in both directions without wrapping.
+        let mut job = SearchJob::start(
+            &log,
+            query("beta", true),
+            Some(1),
+            5,
+            SearchDirection::Forward,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            finish_job(&mut job),
+            SearchOutcome {
+                hit: Some(3),
+                wrapped: false
+            }
+        );
+        let mut job = SearchJob::start(
+            &log,
+            query("alpha", false),
+            Some(4),
+            5,
+            SearchDirection::Backward,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            finish_job(&mut job),
+            SearchOutcome {
+                hit: Some(0),
                 wrapped: false
             }
         );
