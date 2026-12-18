@@ -19,6 +19,7 @@ eframe = { version = "0.36", default-features = false, features = [
 encoding_rs = "0.8"
 flate2 = "1"
 memchr = "2"
+notify = "9"
 pollster = "1"
 regex = "1"
 rfd = "0.18"

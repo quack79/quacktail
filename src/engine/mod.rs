@@ -15,6 +15,7 @@
 //!   reloaded when the archive changes.
 
 pub mod encoding;
+pub mod watch;
 
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};

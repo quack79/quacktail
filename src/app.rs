@@ -1,13 +1,16 @@
-use std::fmt::Write as _;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, TryRecvError};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Align2, Color32, FontId, Key, Modifiers, RichText, Sense, ThemePreference, Ui, Vec2,
+    self, Align2, Color32, FontId, Galley, Key, Modifiers, RichText, Sense, ThemePreference, Ui,
+    Vec2,
 };
 
+use crate::engine::watch::LogWatcher;
 use crate::engine::LogFile;
 use crate::highlight::{self, HighlightRule, Highlighter};
 use crate::search::{self, SearchDirection, SearchJob, SearchQuery};
@@ -17,8 +20,15 @@ const FONT_SIZE: f32 = 13.0;
 /// Slack used when comparing the scroll position with the end of the content.
 const BOTTOM_TOLERANCE: f32 = 4.0;
 const SEARCH_REPAINT_INTERVAL: Duration = Duration::from_millis(50);
-const REPAINT_INTERVAL: Duration = Duration::from_millis(100);
-const IDLE_REPAINT_INTERVAL: Duration = Duration::from_millis(1000);
+/// Only repaint periodically while the background index runs (progress updates).
+const INDEXING_REPAINT_INTERVAL: Duration = Duration::from_millis(100);
+/// Fallback poll cadence while a tab follows or indexes (network drives etc.).
+const FOLLOW_FALLBACK_INTERVAL: Duration = Duration::from_secs(1);
+/// Fallback poll cadence while tabs exist but none follow or index (rotation).
+const IDLE_FALLBACK_INTERVAL: Duration = Duration::from_secs(5);
+/// Cached row galleys are rebuilt after this many rendered frames as an atlas
+/// safety net.
+const ROW_CACHE_MAX_AGE: u64 = 120;
 const THEME_STORAGE_KEY: &str = "theme";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -93,10 +103,72 @@ struct GotoState {
     error: Option<String>,
 }
 
+#[derive(PartialEq)]
+struct RowMeta {
+    pixels_per_point: f32,
+    font_image_size: [usize; 2],
+    max_chars: usize,
+    show_line_numbers: bool,
+    default_text_color: Color32,
+    gutter_color: Color32,
+}
+
+struct CachedRow {
+    line: String,
+    color: Color32,
+    number_galley: Option<Arc<Galley>>,
+    text_galley: Arc<Galley>,
+    widget_label: String,
+}
+
+#[derive(Default)]
+struct RowCache {
+    meta: Option<RowMeta>,
+    rows: HashMap<usize, CachedRow>,
+    last_frame: Option<u64>,
+    /// Galley laid out every frame to notice egui rebuilding its font atlas/cache.
+    font_canary: Option<Arc<Galley>>,
+}
+
+impl RowCache {
+    fn clear(&mut self) {
+        self.rows.clear();
+        self.meta = None;
+        self.last_frame = None;
+        self.font_canary = None;
+    }
+
+    fn prepare(
+        &mut self,
+        meta: RowMeta,
+        visible: std::ops::Range<usize>,
+        frame: u64,
+        font_canary: &Arc<Galley>,
+    ) {
+        let stale = self
+            .last_frame
+            .is_none_or(|last| frame.wrapping_sub(last) > ROW_CACHE_MAX_AGE);
+        // Cached galleys point into egui's font atlas; if egui recreated its font
+        // state (new atlas/options), the canary galley is a fresh allocation.
+        let fonts_rebuilt = self
+            .font_canary
+            .as_ref()
+            .is_none_or(|previous| !Arc::ptr_eq(previous, font_canary));
+        if stale || fonts_rebuilt || self.meta.as_ref() != Some(&meta) {
+            self.rows.clear();
+        }
+        self.meta = Some(meta);
+        self.last_frame = Some(frame);
+        self.font_canary = Some(Arc::clone(font_canary));
+        self.rows.retain(|row, _| visible.contains(row));
+    }
+}
+
 struct Tab {
     id: u64,
     path: PathBuf,
     log: LogFile,
+    watcher: Option<LogWatcher>,
     follow: bool,
     /// False after the user explicitly turned Follow off; prevents scroll-to-bottom
     /// from silently turning it back on.
@@ -106,14 +178,16 @@ struct Tab {
     search: SearchState,
     goto: GotoState,
     last_offset_y: f32,
+    row_cache: RowCache,
 }
 
 impl Tab {
-    fn new(id: u64, path: PathBuf, log: LogFile) -> Self {
+    fn new(id: u64, path: PathBuf, log: LogFile, watcher: Option<LogWatcher>) -> Self {
         Self {
             id,
             path,
             log,
+            watcher,
             follow: true,
             auto_resume: true,
             highlight_row: None,
@@ -121,6 +195,7 @@ impl Tab {
             search: SearchState::default(),
             goto: GotoState::default(),
             last_offset_y: 0.0,
+            row_cache: RowCache::default(),
         }
     }
 
@@ -138,6 +213,7 @@ struct OpenDialog {
 }
 
 pub struct QuacktailApp {
+    ctx: egui::Context,
     tabs: Vec<Tab>,
     active: Option<usize>,
     next_tab_id: u64,
@@ -149,6 +225,8 @@ pub struct QuacktailApp {
     open_error: Option<String>,
     timing: Option<TimingState>,
     open_dialog: Option<OpenDialog>,
+    last_fallback_poll: Instant,
+    frame: u64,
 }
 
 impl QuacktailApp {
@@ -168,6 +246,7 @@ impl QuacktailApp {
         let highlighter = Highlighter::new(&rules);
 
         Self {
+            ctx: cc.egui_ctx.clone(),
             tabs: Vec::new(),
             active: None,
             next_tab_id: 0,
@@ -179,6 +258,8 @@ impl QuacktailApp {
             open_error: None,
             timing: None,
             open_dialog: None,
+            last_fallback_poll: Instant::now(),
+            frame: 0,
         }
     }
 
@@ -242,9 +323,19 @@ impl QuacktailApp {
             Ok(log) => {
                 self.next_tab_id += 1;
                 let id = self.next_tab_id;
-                self.tabs.push(Tab::new(id, path, log));
+                let ctx = self.ctx.clone();
+                let watcher = LogWatcher::new(&path, move |delay| {
+                    if delay.is_zero() {
+                        ctx.request_repaint();
+                    } else {
+                        ctx.request_repaint_after(delay);
+                    }
+                })
+                .ok();
+                self.tabs.push(Tab::new(id, path, log, watcher));
                 self.active = Some(self.tabs.len() - 1);
                 self.open_error = None;
+                self.ctx.request_repaint();
             }
             Err(error) => {
                 self.open_error = Some(format!("Could not open {}: {error}", path.display()));
@@ -683,6 +774,7 @@ impl QuacktailApp {
             return;
         };
         let highlighter = &self.highlighter;
+        let frame = self.frame;
 
         let Tab {
             id,
@@ -692,6 +784,7 @@ impl QuacktailApp {
             highlight_row,
             pending_scroll,
             last_offset_y,
+            row_cache,
             ..
         } = tab;
 
@@ -737,6 +830,11 @@ impl QuacktailApp {
         let default_text_color = ui.visuals().text_color();
         let gutter_color = ui.visuals().weak_text_color();
         let hit_background = hit_row_color(dark_mode);
+        // Layout one known glyph per frame; egui's galley cache returns the same
+        // allocation until it rebuilds its fonts, which invalidates cached rows.
+        let font_canary = ui.ctx().fonts_mut(|fonts| {
+            fonts.layout_no_wrap("0".to_owned(), font_id.clone(), default_text_color)
+        });
 
         let scroll_output = ui
             .scope(|ui| {
@@ -752,23 +850,72 @@ impl QuacktailApp {
                     let content_width = ui.available_width();
                     let text_width = (content_width - gutter_width).max(0.0);
                     let max_chars = (text_width / char_width).floor() as usize;
-                    let mut number_buffer = String::with_capacity(24);
+                    let meta = RowMeta {
+                        pixels_per_point: ui.ctx().pixels_per_point(),
+                        font_image_size: ui.ctx().fonts(|fonts| fonts.font_image_size()),
+                        max_chars,
+                        show_line_numbers,
+                        default_text_color,
+                        gutter_color,
+                    };
+                    row_cache.prepare(meta, row_range.clone(), frame, &font_canary);
 
-                    for (offset, line) in lines.iter().enumerate() {
+                    for (offset, line) in lines.into_iter().enumerate() {
                         let row = row_range.start + offset;
                         let (rect, response) = ui.allocate_exact_size(
                             Vec2::new(content_width, ROW_HEIGHT),
                             Sense::hover(),
                         );
-                        // Only rows laid out by show_rows (the visible window) get an
-                        // AccessKit node: the full 10M-row log is never exposed.
-                        response.widget_info(|| {
-                            let label = if show_line_numbers {
+                        let cache_hit = row_cache
+                            .rows
+                            .get(&row)
+                            .is_some_and(|cached| cached.line == line);
+                        if !cache_hit {
+                            let color = highlighter
+                                .color_for(&line)
+                                .map_or(default_text_color, |rgb| {
+                                    Color32::from_rgb(rgb[0], rgb[1], rgb[2])
+                                });
+                            let number_galley = if show_line_numbers {
+                                let number = (row + 1).to_string();
+                                Some(ui.ctx().fonts_mut(|fonts| {
+                                    fonts.layout_no_wrap(number, font_id.clone(), gutter_color)
+                                }))
+                            } else {
+                                None
+                            };
+                            let widget_label = if show_line_numbers {
                                 format!("Line {}: {}", format_thousands(row + 1), line)
                             } else {
                                 line.clone()
                             };
-                            egui::WidgetInfo::labeled(egui::WidgetType::Label, true, label)
+                            let shown = truncate_to_chars(&line, max_chars).to_owned();
+                            let text_galley = ui.ctx().fonts_mut(|fonts| {
+                                fonts.layout_no_wrap(shown, font_id.clone(), color)
+                            });
+                            row_cache.rows.insert(
+                                row,
+                                CachedRow {
+                                    line,
+                                    color,
+                                    number_galley,
+                                    text_galley,
+                                    widget_label,
+                                },
+                            );
+                        }
+                        let cached = row_cache
+                            .rows
+                            .get(&row)
+                            .expect("row cache entry was inserted above");
+                        // Only rows laid out by show_rows (the visible window) get an
+                        // AccessKit node: the full 10M-row log is never exposed.
+                        response.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::WidgetType::Label,
+                                true,
+                                cached.widget_label.clone(),
+                            )
                         });
                         if hit_row == Some(row) {
                             ui.painter().rect_filled(rect, 0.0, hit_background);
@@ -776,30 +923,24 @@ impl QuacktailApp {
 
                         let row_painter =
                             ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
-                        if show_line_numbers {
-                            number_buffer.clear();
-                            let _ = write!(number_buffer, "{}", row + 1);
-                            row_painter.text(
-                                egui::pos2(rect.left() + gutter_width - 6.0, rect.center().y),
-                                Align2::RIGHT_CENTER,
-                                &number_buffer,
-                                font_id.clone(),
+                        if let Some(number_galley) = &cached.number_galley {
+                            let position =
+                                egui::pos2(rect.left() + gutter_width - 6.0, rect.center().y);
+                            let aligned =
+                                Align2::RIGHT_CENTER.anchor_size(position, number_galley.size());
+                            row_painter.galley(
+                                aligned.min,
+                                Arc::clone(number_galley),
                                 gutter_color,
                             );
                         }
-
-                        let color = highlighter
-                            .color_for(line)
-                            .map_or(default_text_color, |rgb| {
-                                Color32::from_rgb(rgb[0], rgb[1], rgb[2])
-                            });
-                        let shown = truncate_to_chars(line, max_chars);
-                        row_painter.text(
-                            egui::pos2(rect.left() + gutter_width, rect.center().y),
-                            Align2::LEFT_CENTER,
-                            shown,
-                            font_id.clone(),
-                            color,
+                        let position = egui::pos2(rect.left() + gutter_width, rect.center().y);
+                        let aligned =
+                            Align2::LEFT_CENTER.anchor_size(position, cached.text_galley.size());
+                        row_painter.galley(
+                            aligned.min,
+                            Arc::clone(&cached.text_galley),
+                            cached.color,
                         );
                     }
                 })
@@ -1003,6 +1144,9 @@ impl QuacktailApp {
                 .iter()
                 .map(|rule| highlight::validate_rule(rule).err())
                 .collect();
+            for tab in &mut self.tabs {
+                tab.row_cache.clear();
+            }
             ctx.request_repaint();
         }
     }
@@ -1022,12 +1166,39 @@ impl eframe::App for QuacktailApp {
         }
         let ctx = ui.ctx().clone();
         self.poll_open_dialog();
+        self.frame = self.frame.wrapping_add(1);
+
+        let now = Instant::now();
+        let any_follow_or_indexing = self
+            .tabs
+            .iter()
+            .any(|tab| tab.follow || tab.log.is_indexing());
+        let fallback_interval = if any_follow_or_indexing {
+            FOLLOW_FALLBACK_INTERVAL
+        } else {
+            IDLE_FALLBACK_INTERVAL
+        };
+        let fallback_due = !self.tabs.is_empty()
+            && now.saturating_duration_since(self.last_fallback_poll) >= fallback_interval;
+        if fallback_due {
+            self.last_fallback_poll = now;
+        }
 
         for tab in &mut self.tabs {
             let was_indexing = tab.log.is_indexing();
             let preview_rows = tab.log.line_count();
+            let pending = tab.watcher.as_ref().is_some_and(LogWatcher::take_pending);
+            // Watcher events are drained as one batch: a single poll extends by all
+            // appended lines. Tabs without a working watcher (network drives) still
+            // ride the fallback tick, and indexing tabs also poll on progress ticks.
+            if !(pending || fallback_due || was_indexing) {
+                continue;
+            }
             if tab.log.poll() {
                 let line_count = tab.log.line_count();
+                if line_count < preview_rows || (was_indexing && !tab.log.is_indexing()) {
+                    tab.row_cache.clear();
+                }
                 if tab.highlight_row.is_some_and(|row| row >= line_count) {
                     tab.highlight_row = None;
                 }
@@ -1055,18 +1226,26 @@ impl eframe::App for QuacktailApp {
             }
         }
         poll_search_jobs(&mut self.tabs);
-        // Repaint quickly while a background search reports progress, poll slower
-        // while a tab is following or indexing, and stay idle otherwise.
+        // Repaint quickly while a background search reports progress.
         if self.tabs.iter().any(|tab| tab.search.job.is_some()) {
             ctx.request_repaint_after(SEARCH_REPAINT_INTERVAL);
-        } else if self
-            .tabs
-            .iter()
-            .any(|tab| tab.follow || tab.log.is_indexing())
-        {
-            ctx.request_repaint_after(REPAINT_INTERVAL);
-        } else if !self.tabs.is_empty() {
-            ctx.request_repaint_after(IDLE_REPAINT_INTERVAL);
+        }
+        // Following/idle tabs are repainted by file-change notifications; a low
+        // frequency fallback still notices missed events (network drives, rotation).
+        // Only indexing requests periodic frames, for progress updates.
+        if !self.tabs.is_empty() {
+            if self.tabs.iter().any(|tab| tab.log.is_indexing()) {
+                ctx.request_repaint_after(INDEXING_REPAINT_INTERVAL);
+            } else {
+                let any_follow = self.tabs.iter().any(|tab| tab.follow);
+                let interval = if any_follow {
+                    FOLLOW_FALLBACK_INTERVAL
+                } else {
+                    IDLE_FALLBACK_INTERVAL
+                };
+                let elapsed = Instant::now().saturating_duration_since(self.last_fallback_poll);
+                ctx.request_repaint_after(interval.saturating_sub(elapsed));
+            }
         }
 
         let current_theme = self.theme;
