@@ -22,10 +22,46 @@ use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 /// batched into at most ~5 updates/s).
 pub const BATCH_INTERVAL: Duration = Duration::from_millis(200);
 
+/// Interval of the Windows polling fallback. Windows directory notifications
+/// (`ReadDirectoryChangesW`) can defer reporting writes made through a still-open
+/// file handle until the handle is closed, so a periodic recheck keeps follow
+/// working for logs that stay open.
+#[cfg(target_os = "windows")]
+pub const POLL_FALLBACK_INTERVAL: Duration = Duration::from_millis(500);
+
 /// Watches one log file for changes and wakes the UI when it may need to poll.
 pub struct LogWatcher {
     watcher: Option<RecommendedWatcher>,
     pending: Arc<AtomicBool>,
+    #[cfg(target_os = "windows")]
+    fallback: Option<FallbackPoll>,
+}
+
+#[cfg(target_os = "windows")]
+struct FallbackPoll {
+    stop: std::sync::mpsc::Sender<()>,
+    thread: std::thread::JoinHandle<()>,
+}
+
+#[cfg(target_os = "windows")]
+fn start_fallback_poll<F>(pending: Arc<AtomicBool>, wake: Arc<F>) -> Option<FallbackPoll>
+where
+    F: Fn(Duration) + Send + Sync + 'static,
+{
+    let (stop, stop_rx) = std::sync::mpsc::channel::<()>();
+    let thread = std::thread::Builder::new()
+        .name("quacktail-watch-poll".to_owned())
+        .spawn(move || loop {
+            match stop_rx.recv_timeout(POLL_FALLBACK_INTERVAL) {
+                Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    pending.store(true, Ordering::Release);
+                    wake(Duration::ZERO);
+                }
+            }
+        })
+        .ok()?;
+    Some(FallbackPoll { stop, thread })
 }
 
 impl LogWatcher {
@@ -89,9 +125,14 @@ impl LogWatcher {
             .watch(path, RecursiveMode::NonRecursive)
             .map_err(|err| format!("watch {}: {err}", path.display()))?;
 
+        #[cfg(target_os = "windows")]
+        let fallback = start_fallback_poll(Arc::clone(&pending), Arc::clone(&wake));
+
         Ok(LogWatcher {
             watcher: Some(watcher),
             pending,
+            #[cfg(target_os = "windows")]
+            fallback,
         })
     }
 
@@ -113,6 +154,11 @@ impl Drop for LogWatcher {
     fn drop(&mut self) {
         // Dropping the notify watcher stops its backend thread.
         drop(self.watcher.take());
+        #[cfg(target_os = "windows")]
+        if let Some(fallback) = self.fallback.take() {
+            drop(fallback.stop);
+            let _ = fallback.thread.join();
+        }
     }
 }
 
