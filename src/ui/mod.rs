@@ -21,6 +21,7 @@ pub mod status;
 pub mod tabs;
 pub mod toolbar;
 pub mod view;
+pub mod wildcard_dialog;
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -164,6 +165,7 @@ impl UiState {
         let mut actions = ActionRegistry::new();
         menu::register(&mut actions);
         about::register(&mut actions);
+        wildcard_dialog::register(&mut actions);
         tabs::register(&mut actions);
         view::register(&mut actions);
         find::register(&mut actions);
@@ -417,6 +419,7 @@ impl UiState {
             highlight_dialog::window(self, &ctx);
         }
         about::window(&ctx);
+        wildcard_dialog::window(&ctx, self);
         crate::platform::update::window(&ctx);
 
         if let Some(timing) = self.timing.as_mut() {

@@ -221,8 +221,18 @@ fn event_relevant(event: &Event, target_name: &OsStr, watch_dir: &Path) -> bool 
         return true;
     }
     let watch_dir_name = watch_dir.file_name();
+    let target_pattern = target_name
+        .to_str()
+        .filter(|name| name.contains(['*', '?']));
     event.paths.iter().any(|path| {
-        path.file_name() == Some(target_name)
+        let matches_target = match target_pattern {
+            Some(pattern) => path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| crate::engine::wildcard::matches_filename(pattern, name)),
+            None => path.file_name() == Some(target_name),
+        };
+        matches_target
             || path.as_path() == watch_dir
             || (watch_dir_name.is_some() && path.file_name() == watch_dir_name)
     })
@@ -441,5 +451,13 @@ mod tests {
         let access = Event::new(EventKind::Access(AccessKind::Open(AccessMode::Read)))
             .add_path(PathBuf::from("/logs/app.log"));
         assert!(!event_relevant(&access, name, dir));
+
+        let wildcard = OsStr::new("service-*.log");
+        let created = Event::new(EventKind::Create(CreateKind::Any))
+            .add_path(PathBuf::from("/logs/service-2026.LOG"));
+        assert!(event_relevant(&created, wildcard, dir));
+        let unrelated = Event::new(EventKind::Create(CreateKind::Any))
+            .add_path(PathBuf::from("/logs/other.txt"));
+        assert!(!event_relevant(&unrelated, wildcard, dir));
     }
 }

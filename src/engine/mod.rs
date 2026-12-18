@@ -17,6 +17,7 @@
 
 pub mod encoding;
 pub mod watch;
+pub mod wildcard;
 
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
@@ -24,7 +25,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, TryRecvError};
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, Instant, SystemTime};
 
 use flate2::read::GzDecoder;
 use same_file::Handle;
@@ -101,26 +102,34 @@ pub struct FileStatus {
     pub index_progress: f32,
     /// Last open/read error, if the file is currently unavailable. Old content is kept.
     pub error: Option<String>,
+    /// Wildcard monitor with no matching file yet (or all matching files gone).
+    pub waiting_for_files: bool,
 }
 
 pub struct LogFile {
     path: PathBuf,
+    /// Original wildcard pattern when this is a wildcard monitor (`path` is then
+    /// the current matched file, or the pattern while waiting for files).
+    wildcard_pattern: Option<PathBuf>,
     encoding: EncodingKind,
     /// User-selected encoding override; `None` means auto-detect on open/reload.
     forced_encoding: Option<EncodingKind>,
-    file: File,
-    identity: Handle,
+    file: Option<File>,
+    identity: Option<Handle>,
     error: Option<String>,
     content: Content,
     /// Incremented each time the content is reloaded from disk (rotation,
-    /// truncation, replacement, recovery).
+    /// truncation, replacement, recovery, wildcard switch).
     reloads: u64,
+    /// Throttles directory rescans while a wildcard target is being indexed.
+    wildcard_last_check: Instant,
 }
 
 enum Content {
     Plain(Plain),
     Gzip(Gzip),
     Loading(Loading),
+    Waiting,
 }
 
 struct Plain {
@@ -257,6 +266,9 @@ impl LogFile {
         path: &Path,
         encoding: Option<EncodingKind>,
     ) -> Result<LogFile, String> {
+        if wildcard::has_wildcard(path) {
+            return Self::open_wildcard(path, encoding, false);
+        }
         let loaded = load_path(path, encoding)?;
         Ok(Self::from_loaded(path, loaded, encoding))
     }
@@ -272,21 +284,80 @@ impl LogFile {
         path: &Path,
         encoding: Option<EncodingKind>,
     ) -> Result<LogFile, String> {
+        if wildcard::has_wildcard(path) {
+            return Self::open_wildcard(path, encoding, true);
+        }
         let loaded = load_path_lazy(path, encoding)?;
         Ok(Self::from_loaded(path, loaded, encoding))
+    }
+
+    fn open_wildcard(
+        pattern: &Path,
+        encoding: Option<EncodingKind>,
+        lazy: bool,
+    ) -> Result<LogFile, String> {
+        match wildcard::newest_match(pattern)? {
+            Some(path) => {
+                let loaded = if lazy {
+                    load_path_lazy(&path, encoding)?
+                } else {
+                    load_path(&path, encoding)?
+                };
+                let mut log = Self::from_loaded(&path, loaded, encoding);
+                log.wildcard_pattern = Some(pattern.to_path_buf());
+                Ok(log)
+            }
+            None => Ok(Self::waiting(pattern, encoding)),
+        }
+    }
+
+    fn waiting(pattern: &Path, forced_encoding: Option<EncodingKind>) -> LogFile {
+        LogFile {
+            path: pattern.to_path_buf(),
+            wildcard_pattern: Some(pattern.to_path_buf()),
+            encoding: forced_encoding.unwrap_or(EncodingKind::Utf8),
+            forced_encoding,
+            file: None,
+            identity: None,
+            error: None,
+            content: Content::Waiting,
+            reloads: 0,
+            wildcard_last_check: Instant::now(),
+        }
     }
 
     fn from_loaded(path: &Path, loaded: Loaded, forced_encoding: Option<EncodingKind>) -> LogFile {
         LogFile {
             path: path.to_path_buf(),
+            wildcard_pattern: None,
             encoding: loaded.encoding,
             forced_encoding,
-            file: loaded.file,
-            identity: loaded.identity,
+            file: Some(loaded.file),
+            identity: Some(loaded.identity),
             error: None,
             content: loaded.content,
             reloads: 0,
+            wildcard_last_check: Instant::now(),
         }
+    }
+
+    /// Original wildcard pattern when this is a wildcard monitor.
+    pub fn wildcard_pattern(&self) -> Option<&Path> {
+        self.wildcard_pattern.as_deref()
+    }
+
+    /// Current matched file path, or `None` while waiting for a wildcard match.
+    pub fn current_file(&self) -> Option<&Path> {
+        if matches!(self.content, Content::Waiting) {
+            None
+        } else {
+            Some(&self.path)
+        }
+    }
+
+    /// Whether this wildcard monitor currently has no matching file.
+    pub fn is_waiting_for_files(&self) -> bool {
+        matches!(self.content, Content::Waiting)
     }
 
     /// The user-selected encoding override, or `None` when auto-detecting.
@@ -314,8 +385,10 @@ impl LogFile {
         if matches!(self.content, Content::Loading(_)) {
             return Err("still indexing".to_owned());
         }
-        let file = self
-            .file
+        let Some(source_file) = &self.file else {
+            return Err("no matching file".to_owned());
+        };
+        let file = source_file
             .try_clone()
             .map_err(|err| format!("clone {} failed: {err}", self.path.display()))?;
         let identity = Handle::from_file(
@@ -337,17 +410,19 @@ impl LogFile {
                 disk_len: gzip.disk_len,
                 mtime: gzip.mtime,
             }),
-            Content::Loading(_) => return Err("still indexing".to_owned()),
+            Content::Loading(_) | Content::Waiting => return Err("no matching file".to_owned()),
         };
         Ok(LogFile {
             path: self.path.clone(),
+            wildcard_pattern: self.wildcard_pattern.clone(),
             encoding: self.encoding,
             forced_encoding: self.forced_encoding,
-            file,
-            identity,
+            file: Some(file),
+            identity: Some(identity),
             error: None,
             content,
             reloads: 0,
+            wildcard_last_check: Instant::now(),
         })
     }
 
@@ -357,6 +432,7 @@ impl LogFile {
             Content::Plain(plain) => (plain.line_count, plain.indexed_len, false),
             Content::Gzip(gzip) => (gzip.lines.len(), gzip.disk_len, true),
             Content::Loading(loading) => (loading.tail_lines.len(), loading.file_len, false),
+            Content::Waiting => (0, 0, false),
         };
         FileStatus {
             path: self.path.clone(),
@@ -367,6 +443,7 @@ impl LogFile {
             indexing: self.is_indexing(),
             index_progress: self.index_progress(),
             error: self.error.clone(),
+            waiting_for_files: matches!(self.content, Content::Waiting),
         }
     }
 
@@ -376,6 +453,7 @@ impl LogFile {
             Content::Plain(plain) => plain.line_count,
             Content::Gzip(gzip) => gzip.lines.len(),
             Content::Loading(loading) => loading.tail_lines.len(),
+            Content::Waiting => 0,
         }
     }
 
@@ -404,13 +482,15 @@ impl LogFile {
         match &mut self.content {
             Content::Gzip(gzip) => gzip.lines.get(index).cloned(),
             Content::Loading(loading) => loading.tail_lines.get(index).cloned(),
+            Content::Waiting => None,
             Content::Plain(plain) => {
                 if index >= plain.line_count {
                     return None;
                 }
                 let kind = self.encoding;
                 let block = index / CHECKPOINT_INTERVAL;
-                if let Err(err) = plain.ensure_block(&mut self.file, kind, block) {
+                let file = self.file.as_mut()?;
+                if let Err(err) = plain.ensure_block(file, kind, block) {
                     self.error = Some(err);
                     return None;
                 }
@@ -441,10 +521,14 @@ impl LogFile {
                 let end = start.saturating_add(count).min(loading.tail_lines.len());
                 loading.tail_lines[start..end].to_vec()
             }
+            Content::Waiting => Vec::new(),
             Content::Plain(plain) => {
                 if start >= plain.line_count {
                     return Vec::new();
                 }
+                let Some(file) = self.file.as_mut() else {
+                    return Vec::new();
+                };
                 let end = start.saturating_add(count).min(plain.line_count);
                 let mut result = Vec::with_capacity(end - start);
                 let mut index = start;
@@ -452,7 +536,7 @@ impl LogFile {
                 while index < end {
                     let block = index / CHECKPOINT_INTERVAL;
                     let base = block * CHECKPOINT_INTERVAL;
-                    if let Err(err) = plain.ensure_block(&mut self.file, kind, block) {
+                    if let Err(err) = plain.ensure_block(file, kind, block) {
                         self.error = Some(err);
                         break;
                     }
@@ -472,12 +556,82 @@ impl LogFile {
         }
     }
 
-    /// Polls for appended data, truncation, replacement/rotation, and missing files.
-    /// Returns `true` when the view may have changed (new/updated lines, reload,
-    /// recovered or newly lost file). Cheap when nothing changed.
+    /// Polls for appended data, truncation, replacement/rotation, missing files,
+    /// and (for wildcard monitors) the newest matching file. Returns `true` when
+    /// the view may have changed. Cheap when nothing changed.
     pub fn poll(&mut self) -> bool {
+        if self.wildcard_pattern.is_some() {
+            return self.poll_wildcard();
+        }
+        self.poll_file()
+    }
+
+    fn poll_wildcard(&mut self) -> bool {
+        let Some(pattern) = self.wildcard_pattern.clone() else {
+            return self.poll_file();
+        };
+        if matches!(&self.content, Content::Loading(_)) {
+            let now = Instant::now();
+            if now.saturating_duration_since(self.wildcard_last_check) < Duration::from_millis(250)
+            {
+                return self.poll_file();
+            }
+            self.wildcard_last_check = now;
+        }
+        let resolved = match wildcard::newest_match(&pattern) {
+            Ok(resolved) => resolved,
+            Err(err) => {
+                let changed = self.error.as_deref() != Some(err.as_str());
+                self.error = Some(err);
+                return changed;
+            }
+        };
+        match resolved {
+            Some(path) => {
+                if matches!(&self.content, Content::Waiting) || path != self.path {
+                    match load_path_lazy(&path, self.forced_encoding) {
+                        Ok(loaded) => {
+                            self.path = path;
+                            self.apply_loaded(loaded);
+                            return true;
+                        }
+                        Err(err) => {
+                            let changed = self.error.as_deref() != Some(err.as_str());
+                            self.error = Some(err);
+                            return changed;
+                        }
+                    }
+                }
+                self.poll_file()
+            }
+            None => {
+                if matches!(&self.content, Content::Waiting) {
+                    let changed = self.error.is_some();
+                    self.error = None;
+                    return changed;
+                }
+                self.enter_waiting(&pattern);
+                true
+            }
+        }
+    }
+
+    fn enter_waiting(&mut self, pattern: &Path) {
+        self.path = pattern.to_path_buf();
+        self.file = None;
+        self.identity = None;
+        self.error = None;
+        self.encoding = self.forced_encoding.unwrap_or(EncodingKind::Utf8);
+        self.content = Content::Waiting;
+        self.reloads = self.reloads.wrapping_add(1);
+    }
+
+    fn poll_file(&mut self) -> bool {
         if matches!(&self.content, Content::Loading(_)) {
             return self.poll_loading();
+        }
+        if matches!(&self.content, Content::Waiting) {
+            return false;
         }
 
         let metadata = match fs::metadata(&self.path) {
@@ -502,12 +656,18 @@ impl LogFile {
                 return true;
             }
         };
-        if path_handle != self.identity {
+        let Some(current_identity) = &self.identity else {
+            return false;
+        };
+        if path_handle != *current_identity {
             return self.try_reload_sync_and_report();
         }
 
         let len = metadata.len();
         let kind = self.encoding;
+        let Some(file) = self.file.as_mut() else {
+            return false;
+        };
         let action = match &mut self.content {
             Content::Plain(plain) => {
                 if len < plain.indexed_len
@@ -517,11 +677,10 @@ impl LogFile {
                 {
                     PollAction::Reload
                 } else {
-                    let rewritten =
-                        match plain.fingerprint.matches(&mut self.file, plain.indexed_len) {
-                            Ok(same) => !same,
-                            Err(_) => true,
-                        };
+                    let rewritten = match plain.fingerprint.matches(file, plain.indexed_len) {
+                        Ok(same) => !same,
+                        Err(_) => true,
+                    };
                     if rewritten {
                         PollAction::Reload
                     } else if len > plain.indexed_len {
@@ -539,7 +698,7 @@ impl LogFile {
                     PollAction::None
                 }
             }
-            Content::Loading(_) => PollAction::None,
+            Content::Loading(_) | Content::Waiting => PollAction::None,
         };
 
         match action {
@@ -547,8 +706,8 @@ impl LogFile {
             PollAction::Reload => self.try_reload_sync_and_report(),
             PollAction::Extend(new_len) => {
                 let result = match &mut self.content {
-                    Content::Plain(plain) => plain.extend(&mut self.file, kind, new_len),
-                    Content::Gzip(_) | Content::Loading(_) => Ok(()),
+                    Content::Plain(plain) => plain.extend(file, kind, new_len),
+                    Content::Gzip(_) | Content::Loading(_) | Content::Waiting => Ok(()),
                 };
                 match result {
                     Ok(()) => true,
@@ -592,7 +751,10 @@ impl LogFile {
                 return changed;
             }
         };
-        if path_handle != self.identity {
+        let Some(current_identity) = &self.identity else {
+            return false;
+        };
+        if path_handle != *current_identity {
             return self.start_lazy_reload_and_report();
         }
 
@@ -608,7 +770,10 @@ impl LogFile {
         let mut changed = false;
         if len > file_len {
             let kind = self.encoding;
-            let preview = match read_tail_preview(&mut self.file, kind, len) {
+            let Some(file) = self.file.as_mut() else {
+                return false;
+            };
+            let preview = match read_tail_preview(file, kind, len) {
                 Ok(lines) => lines,
                 Err(err) => {
                     let message = format!("read {} failed: {err}", self.path.display());
@@ -649,20 +814,22 @@ impl LogFile {
             match result {
                 Ok((checkpoints, line_count, unterminated_last, bytes_covered)) => {
                     let kind = self.encoding;
+                    let Some(file) = self.file.as_mut() else {
+                        return false;
+                    };
                     let mut plain = Plain {
                         checkpoints,
                         line_count,
                         indexed_len: bytes_covered,
                         unterminated_last,
-                        fingerprint: TailFingerprint::read(&mut self.file, bytes_covered)
-                            .unwrap_or_default(),
+                        fingerprint: TailFingerprint::read(file, bytes_covered).unwrap_or_default(),
                         cache: BlockCache::default(),
                     };
                     if len > bytes_covered {
                         if encoding::is_utf16(kind) && !bytes_covered.is_multiple_of(2) {
                             return self.start_lazy_reload_and_report();
                         }
-                        if let Err(err) = plain.extend(&mut self.file, kind, len) {
+                        if let Err(err) = plain.extend(file, kind, len) {
                             self.content = Content::Plain(plain);
                             self.error = Some(err);
                             return true;
@@ -688,16 +855,34 @@ impl LogFile {
     /// Forces a fresh lazy reload (re-detect encoding unless one is forced, new
     /// preview, background re-index).
     pub fn reload(&mut self) {
+        if let Some(pattern) = self.wildcard_pattern.clone() {
+            self.reload_wildcard(&pattern);
+            return;
+        }
         match load_path_lazy(&self.path, self.forced_encoding) {
             Ok(loaded) => self.apply_loaded(loaded),
             Err(err) => self.error = Some(err),
         }
     }
 
+    fn reload_wildcard(&mut self, pattern: &Path) {
+        match wildcard::newest_match(pattern) {
+            Ok(Some(path)) => match load_path_lazy(&path, self.forced_encoding) {
+                Ok(loaded) => {
+                    self.path = path;
+                    self.apply_loaded(loaded);
+                }
+                Err(err) => self.error = Some(err),
+            },
+            Ok(None) => self.enter_waiting(pattern),
+            Err(err) => self.error = Some(err),
+        }
+    }
+
     fn apply_loaded(&mut self, loaded: Loaded) {
         self.encoding = loaded.encoding;
-        self.file = loaded.file;
-        self.identity = loaded.identity;
+        self.file = Some(loaded.file);
+        self.identity = Some(loaded.identity);
         self.content = loaded.content;
         self.error = None;
         self.reloads = self.reloads.wrapping_add(1);
@@ -1397,6 +1582,81 @@ mod tests {
         // The renamed file is still available through a fresh open.
         let old_log = LogFile::open(&moved).unwrap();
         assert_eq!(old_log.line_count(), 2);
+    }
+
+    fn write_with_mtime(path: &Path, contents: &[u8], seconds: u64) {
+        fs::write(path, contents).unwrap();
+        let file = fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_modified(UNIX_EPOCH + Duration::from_secs(seconds))
+            .unwrap();
+    }
+
+    #[test]
+    fn wildcard_waits_then_switches_to_newest_file() {
+        let dir = TempDir::new("wildcard");
+        let pattern = dir.file("service-*.log");
+        let mut log = LogFile::open_lazy(&pattern).unwrap();
+        assert!(log.is_waiting_for_files());
+        assert_eq!(log.wildcard_pattern(), Some(pattern.as_path()));
+        assert_eq!(log.current_file(), None);
+        let status = log.status();
+        assert!(status.waiting_for_files);
+        assert_eq!(status.line_count, 0);
+        assert_eq!(status.error, None);
+        assert_eq!(log.line_count(), 0);
+        assert_eq!(log.line(0), None);
+        assert!(!log.poll());
+
+        let first = dir.file("service-1.log");
+        write_with_mtime(&first, b"first-one\nfirst-two\n", 100);
+        assert!(log.poll());
+        wait_until_indexed(&mut log);
+        assert!(!log.is_waiting_for_files());
+        assert_eq!(log.current_file(), Some(first.as_path()));
+        assert_eq!(log.lines(0, 5), vec!["first-one", "first-two"]);
+
+        // A newer matching file takes over the monitor.
+        let second = dir.file("service-2.log");
+        write_with_mtime(&second, b"second-one\n", 200);
+        assert!(log.poll());
+        wait_until_indexed(&mut log);
+        assert_eq!(log.current_file(), Some(second.as_path()));
+        assert_eq!(log.lines(0, 5), vec!["second-one"]);
+        assert_eq!(log.status().path, second);
+
+        // Non-matching files are ignored.
+        let other = dir.file("other.txt");
+        write_with_mtime(&other, b"nope\n", 300);
+        assert!(!log.poll());
+        assert_eq!(log.current_file(), Some(second.as_path()));
+
+        // Removing every matching file returns to the waiting state.
+        fs::remove_file(&first).unwrap();
+        fs::remove_file(&second).unwrap();
+        assert!(log.poll());
+        assert!(log.is_waiting_for_files());
+        assert_eq!(log.line_count(), 0);
+        assert_eq!(log.status().error, None);
+    }
+
+    #[test]
+    fn wildcard_follows_appends_in_current_file() {
+        let dir = TempDir::new("wildcard-append");
+        let pattern = dir.file("app-?.log");
+        let current = dir.file("app-a.log");
+        write_with_mtime(&current, b"one\n", 100);
+        let mut log = LogFile::open(&pattern).unwrap();
+        assert_eq!(log.current_file(), Some(current.as_path()));
+        assert_eq!(log.lines(0, 5), vec!["one"]);
+
+        append(&current, b"two\n");
+        assert!(log.poll());
+        assert_eq!(log.lines(0, 5), vec!["one", "two"]);
+
+        // In-place rewrite of the current file still reloads through the monitor.
+        fs::write(&current, b"rewritten\n").unwrap();
+        assert!(log.poll());
+        assert_eq!(log.lines(0, 5), vec!["rewritten"]);
     }
 
     #[test]

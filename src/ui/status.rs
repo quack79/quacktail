@@ -28,19 +28,42 @@ pub(crate) fn status_bar_ui(ui: &mut Ui, state: &mut UiState) {
             return;
         };
         let status = tab.log.status();
-        if status.indexing {
-            ui.label(format!("Indexing… {:.0}%", status.index_progress * 100.0));
-            ui.separator();
-            ui.label(format!(
-                "tail preview ({} lines)",
-                format_thousands(status.line_count)
-            ));
-        } else {
-            ui.label(format!("{} lines", format_thousands(status.line_count)));
+        if let Some(pattern) = tab.log.wildcard_pattern() {
+            if status.waiting_for_files {
+                ui.label(format!("Waiting for files matching {}", pattern.display()))
+                    .on_hover_text(pattern.display().to_string());
+                ui.separator();
+            } else if let Some(current) = tab.log.current_file() {
+                ui.label(format!(
+                    "{} → {}",
+                    pattern
+                        .file_name()
+                        .map(|name| name.to_string_lossy())
+                        .unwrap_or_default(),
+                    current
+                        .file_name()
+                        .map(|name| name.to_string_lossy())
+                        .unwrap_or_default()
+                ))
+                .on_hover_text(current.display().to_string());
+                ui.separator();
+            }
         }
-        ui.separator();
-        ui.label(format_size(status.size_bytes));
-        ui.separator();
+        if !status.waiting_for_files {
+            if status.indexing {
+                ui.label(format!("Indexing… {:.0}%", status.index_progress * 100.0));
+                ui.separator();
+                ui.label(format!(
+                    "tail preview ({} lines)",
+                    format_thousands(status.line_count)
+                ));
+            } else {
+                ui.label(format!("{} lines", format_thousands(status.line_count)));
+            }
+            ui.separator();
+            ui.label(format_size(status.size_bytes));
+            ui.separator();
+        }
         let forced = tab.log.forced_encoding();
         let selected_text = match forced {
             Some(kind) => kind.label().to_owned(),
@@ -104,6 +127,7 @@ fn apply_encoding_choice(tab: &mut Tab, choice: Option<EncodingKind>) {
     } else {
         (tab.view.last_offset_y / ROW_HEIGHT).round().max(0.0) as usize
     };
+    tab.config.encoding = choice.map(|kind| kind.label().to_owned());
     tab.log.set_encoding(choice);
     tab.view.row_cache.clear();
     tab.view.highlight_row = None;
