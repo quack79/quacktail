@@ -63,7 +63,7 @@ fn source_basename(source_file: &str) -> &str {
         return "?";
     }
     trimmed
-        .rsplit(|c| c == '/' || c == '\\')
+        .rsplit(['/', '\\'])
         .next()
         .filter(|part| !part.is_empty())
         .unwrap_or("?")
