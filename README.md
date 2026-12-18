@@ -1,5 +1,7 @@
 # QuackTail
 
+[![CI](https://github.com/quack79/quacktail-rs/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/quack79/quacktail-rs/actions/workflows/ci.yml)
+
 A small Rust + egui/eframe prototype of QuackTail, the Windows log-tail viewer
 (C#/WinForms), built to find out whether a Rust rewrite would feel better with
 huge log files: fast to open, smooth to scroll, light on memory.
