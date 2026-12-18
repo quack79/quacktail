@@ -8,6 +8,7 @@
 use std::cmp::Ordering;
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::thread;
+use std::time::Duration;
 
 use eframe::egui;
 
@@ -19,6 +20,9 @@ const MSG_NO_RELEASES: &str = "No releases yet.";
 const MSG_NETWORK_ERROR: &str = "Could not check for updates (network or server error).";
 const MSG_PARSE_ERROR: &str = "Could not parse the update information.";
 const WORKER_THREAD_NAME: &str = "quacktail-update-check";
+/// End-to-end deadline for one update check, including DNS, connect, TLS, and
+/// reading the response body.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub(crate) const CHECK: ActionId = ActionId("help.check_updates");
 
@@ -33,6 +37,7 @@ enum CheckState {
 struct UpdateShared {
     generation: u64,
     open: bool,
+    in_flight: bool,
     state: CheckState,
 }
 
@@ -41,6 +46,7 @@ impl Default for UpdateShared {
         Self {
             generation: 0,
             open: false,
+            in_flight: false,
             state: CheckState::Checking,
         }
     }
@@ -68,13 +74,34 @@ pub(crate) fn register(registry: &mut ActionRegistry) {
     });
 }
 
+/// Prepares the shared state for a check. Returns the generation of a newly
+/// started worker, or `None` when a check is already in flight (the existing
+/// worker is reused instead of spawning another one).
+fn begin_check(shared: &mut UpdateShared) -> Option<u64> {
+    shared.open = true;
+    if shared.in_flight {
+        return None;
+    }
+    shared.generation = shared.generation.wrapping_add(1);
+    shared.state = CheckState::Checking;
+    shared.in_flight = true;
+    Some(shared.generation)
+}
+
+/// Records the worker's result if it is still the active generation.
+fn finish_check(shared: &mut UpdateShared, generation: u64, result: CheckState) -> bool {
+    if shared.generation != generation {
+        return false;
+    }
+    shared.in_flight = false;
+    shared.state = result;
+    true
+}
+
 fn start_check(ctx: egui::Context) {
-    let generation = {
-        let mut guard = lock_shared();
-        guard.generation = guard.generation.wrapping_add(1);
-        guard.open = true;
-        guard.state = CheckState::Checking;
-        guard.generation
+    let Some(generation) = begin_check(&mut lock_shared()) else {
+        ctx.request_repaint();
+        return;
     };
 
     let worker_ctx = ctx.clone();
@@ -82,27 +109,18 @@ fn start_check(ctx: egui::Context) {
         .name(WORKER_THREAD_NAME.to_string())
         .spawn(move || {
             let result = check_for_update();
-            let accepted = {
-                let mut guard = lock_shared();
-                if guard.generation == generation {
-                    guard.state = result;
-                    true
-                } else {
-                    false
-                }
-            };
+            let accepted = finish_check(&mut lock_shared(), generation, result);
             if accepted {
                 worker_ctx.request_repaint();
             }
         });
 
     if spawn_result.is_err() {
-        {
-            let mut guard = lock_shared();
-            if guard.generation == generation {
-                guard.state = CheckState::Error(MSG_NETWORK_ERROR.to_string());
-            }
-        }
+        finish_check(
+            &mut lock_shared(),
+            generation,
+            CheckState::Error(MSG_NETWORK_ERROR.to_string()),
+        );
         ctx.request_repaint();
     }
 }
@@ -156,20 +174,33 @@ pub(crate) fn window(ctx: &egui::Context) {
     }
 }
 
-fn check_for_update() -> CheckState {
-    let mut response = match ureq::get(API_URL)
+fn build_update_agent(timeout: Duration) -> ureq::Agent {
+    let config = ureq::Agent::config_builder()
+        .timeout_global(Some(timeout))
+        .build();
+    ureq::Agent::new_with_config(config)
+}
+
+fn fetch_release(agent: &ureq::Agent, url: &str) -> Result<CheckState, &'static str> {
+    let mut response = agent
+        .get(url)
         .header("User-Agent", "QuackTail")
         .header("Accept", "application/vnd.github+json")
         .call()
-    {
-        Ok(response) => response,
-        Err(error) => return CheckState::Error(classify_error(&error).to_string()),
-    };
-    let body = match response.body_mut().read_to_string() {
-        Ok(body) => body,
-        Err(_) => return CheckState::Error(MSG_NETWORK_ERROR.to_string()),
-    };
-    parse_release_response(&body)
+        .map_err(|error| classify_error(&error))?;
+    let body = response
+        .body_mut()
+        .read_to_string()
+        .map_err(|_| MSG_NETWORK_ERROR)?;
+    Ok(parse_release_response(&body))
+}
+
+fn check_for_update() -> CheckState {
+    let agent = build_update_agent(CHECK_TIMEOUT);
+    match fetch_release(&agent, API_URL) {
+        Ok(state) => state,
+        Err(message) => CheckState::Error(message.to_string()),
+    }
 }
 
 fn classify_error(error: &ureq::Error) -> &'static str {
@@ -354,6 +385,69 @@ fn compare_numeric_strings(left: &str, right: &str) -> Ordering {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+    use std::sync::mpsc;
+
+    #[test]
+    fn update_agent_enforces_a_global_deadline() {
+        let agent = build_update_agent(CHECK_TIMEOUT);
+        assert_eq!(agent.config().timeouts().global, Some(CHECK_TIMEOUT));
+    }
+
+    #[test]
+    fn repeated_checks_coalesce_while_one_is_in_flight() {
+        let mut shared = UpdateShared::default();
+        let first = begin_check(&mut shared).expect("first check starts a worker");
+        assert!(shared.open);
+        assert!(shared.in_flight);
+        assert_eq!(begin_check(&mut shared), None);
+        assert_eq!(shared.generation, first);
+        assert_eq!(shared.state, CheckState::Checking);
+
+        assert!(finish_check(&mut shared, first, CheckState::UpToDate));
+        assert!(!shared.in_flight);
+        assert_eq!(shared.state, CheckState::UpToDate);
+
+        let second = begin_check(&mut shared).expect("check starts again after completion");
+        assert_ne!(second, first);
+        assert!(!finish_check(
+            &mut shared,
+            first,
+            CheckState::Error("stale".into())
+        ));
+        assert_eq!(shared.state, CheckState::Checking);
+    }
+
+    #[test]
+    fn stalled_update_request_reaches_bounded_error_state() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind local listener");
+        let addr = listener.local_addr().expect("local addr");
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let server_stop = stop.clone();
+        let server = thread::spawn(move || {
+            if let Ok((stream, _)) = listener.accept() {
+                while !server_stop.load(AtomicOrdering::Relaxed) {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                drop(stream);
+            }
+        });
+
+        let agent = build_update_agent(Duration::from_millis(200));
+        let url = format!("http://{addr}/latest");
+        let (tx, rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            let result = fetch_release(&agent, &url);
+            let _ = tx.send(result);
+        });
+
+        let received = rx.recv_timeout(Duration::from_secs(5));
+        stop.store(true, AtomicOrdering::Relaxed);
+        let _ = server.join();
+        let result = received.expect("update check must finish within a bounded time");
+        let _ = worker.join();
+        assert_eq!(result, Err(MSG_NETWORK_ERROR));
+    }
 
     fn newer_version_tag() -> (String, String) {
         let current = parse_version(crate::platform::VERSION).expect("crate version parses");

@@ -200,18 +200,42 @@ pub fn version_text() -> String {
 }
 
 /// Writes command output where a console user can see it. On Windows the
-/// release binary is a GUI-subsystem executable, so it attaches to the parent
-/// console (when launched from a shell) and writes to `CONOUT$`.
+/// release binary is a GUI-subsystem executable: an inherited redirected
+/// stdout (file or pipe) is used first, and only when there is no usable
+/// output handle does it attach to the parent console and write `CONOUT$`.
 pub fn write_console_output(text: &str) {
     #[cfg(windows)]
     {
         use std::fs::OpenOptions;
+        use std::mem::ManuallyDrop;
+        use std::os::windows::io::{FromRawHandle, RawHandle};
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_UNKNOWN};
+        use windows_sys::Win32::System::Console::{
+            AttachConsole, GetStdHandle, ATTACH_PARENT_PROCESS, STD_OUTPUT_HANDLE,
+        };
+
+        // Prefer the stdout handle the parent handed us: if stdout was
+        // redirected to a file or pipe, writing to CONOUT$ would bypass it.
+        let stdout_handle = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+        if stdout_handle != INVALID_HANDLE_VALUE && !stdout_handle.is_null() {
+            let file_type = unsafe { GetFileType(stdout_handle) };
+            if file_type != FILE_TYPE_UNKNOWN {
+                // ManuallyDrop keeps the inherited handle open after writing.
+                let mut stdout = ManuallyDrop::new(unsafe {
+                    std::fs::File::from_raw_handle(stdout_handle as RawHandle)
+                });
+                if stdout.write_all(text.as_bytes()).is_ok() && stdout.flush().is_ok() {
+                    return;
+                }
+            }
+        }
+
+        // No usable inherited stdout: associate with the parent console.
         // SAFETY: AttachConsole only associates this process with its parent
         // console; no pointers or lifetimes are involved. Failure is harmless.
         unsafe {
-            windows_sys::Win32::System::Console::AttachConsole(
-                windows_sys::Win32::System::Console::ATTACH_PARENT_PROCESS,
-            );
+            AttachConsole(ATTACH_PARENT_PROCESS);
         }
         if let Ok(mut conout) = OpenOptions::new().write(true).open("CONOUT$") {
             if conout.write_all(text.as_bytes()).is_ok() && conout.flush().is_ok() {

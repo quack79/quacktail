@@ -1,31 +1,48 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Single-instance support: a second launch forwards its command-line paths
-//! to the running window and exits. Windows uses a named pipe; Unix uses a
-//! local socket in `$XDG_RUNTIME_DIR` (or the temp directory).
+//! to the running window and exits. Windows uses an authenticated named pipe
+//! whose namespace and DACL derive from the current token's user SID and
+//! logon session; Unix uses a local socket in `$XDG_RUNTIME_DIR` (or the temp
+//! directory).
 //!
 //! Primary detection uses an atomically created per-user lock directory so a
 //! launch race picks exactly one server; a stale lock from a crashed process
-//! is removed when connecting to the old server fails.
+//! is removed when connecting to the old server proves no server is listening.
+//!
+//! Wire protocol: a 4-byte little-endian payload length, the `QTS1` message,
+//! and a positive 4-byte server acknowledgment. Reads and writes are bounded
+//! by a deadline so a stalled client cannot hold the listener or a sender
+//! forever.
 
 use std::ffi::OsString;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io;
+#[cfg(not(windows))]
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+#[cfg(not(windows))]
 use interprocess::local_socket::prelude::*;
+#[cfg(not(windows))]
 use interprocess::local_socket::{ListenerOptions, Name};
 
 /// How many times the second instance retries connecting to the first.
 const CONNECT_RETRIES: u32 = 30;
 /// Delay between connect attempts (C# 30 x 100 ms).
 const CONNECT_RETRY_DELAY: Duration = Duration::from_millis(100);
+/// Deadline for reading or writing one message or acknowledgment.
+const IO_TIMEOUT: Duration = Duration::from_secs(2);
+/// Delay before retrying listener setup after a transient error.
+const LISTENER_RETRY_DELAY: Duration = Duration::from_millis(50);
 /// Upper bound on a single forwarded message (prevents unbounded allocation).
 const MAX_MESSAGE_BYTES: u64 = 1024 * 1024;
 /// Maximum number of paths accepted in one message.
 const MAX_PATHS: usize = 1024;
+/// Positive acknowledgment sent after the server queued the forwarded paths.
+const ACK: [u8; 4] = *b"QTA1";
 
 /// Pending path batches forwarded by secondary launches, drained by the UI.
 static PENDING: Mutex<Vec<Vec<PathBuf>>> = Mutex::new(Vec::new());
@@ -52,6 +69,16 @@ impl Drop for InstanceGuard {
     }
 }
 
+enum ForwardOutcome {
+    /// The running process acknowledged the forwarded paths.
+    Delivered,
+    /// Every attempt failed because no server is listening on the endpoint.
+    NoServer,
+    /// A server may be running but forwarding failed transiently; the lock
+    /// must be preserved.
+    Unavailable(io::Error),
+}
+
 /// Registers the egui context used to request a repaint from the listener
 /// thread when a forwarded launch arrives.
 pub fn set_repaint_context(ctx: eframe::egui::Context) {
@@ -71,37 +98,45 @@ pub fn take_pending() -> Vec<Vec<PathBuf>> {
 
 /// Claims single-instance ownership or forwards `paths` to the running
 /// process. A secondary launch returns [`Instance::Secondary`] only after the
-/// message was delivered; otherwise an error is returned and the caller can
-/// start normally without single-instance forwarding.
+/// message was delivered and acknowledged; otherwise an error is returned and
+/// the caller can start normally without single-instance forwarding.
 pub fn acquire(paths: &[PathBuf]) -> io::Result<Instance> {
-    let lock_dir = lock_dir_path();
+    let tag = namespace_tag()?;
+    let lock_dir = lock_dir_path(&tag);
     match acquire_lock(&lock_dir) {
-        Ok(()) => match bind_listener() {
-            Ok(listener) => {
-                spawn_listener(listener);
-                Ok(Instance::Primary(InstanceGuard { lock_dir }))
-            }
-            Err(error) => {
-                let _ = fs::remove_dir_all(&lock_dir);
-                Err(error)
-            }
-        },
+        Ok(()) => bind_primary(tag, lock_dir),
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
-            if forward_with_retries(paths)? {
-                crate::platform::logging::info(&format!(
-                    "forwarded {} path(s) to running instance",
-                    paths.len()
-                ));
-                return Ok(Instance::Secondary);
+            match forward_with_retries(&tag, paths) {
+                ForwardOutcome::Delivered => {
+                    crate::platform::logging::info(&format!(
+                        "forwarded {} path(s) to running instance",
+                        paths.len()
+                    ));
+                    Ok(Instance::Secondary)
+                }
+                ForwardOutcome::NoServer => {
+                    // The lock belongs to a dead process: reclaim it once.
+                    let _ = fs::remove_dir_all(&lock_dir);
+                    acquire_lock(&lock_dir)?;
+                    bind_primary(tag, lock_dir)
+                }
+                ForwardOutcome::Unavailable(error) => Err(error),
             }
-            // The lock belongs to a dead process: reclaim it once.
-            let _ = fs::remove_dir_all(&lock_dir);
-            acquire_lock(&lock_dir)?;
-            let listener = bind_listener()?;
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn bind_primary(tag: String, lock_dir: PathBuf) -> io::Result<Instance> {
+    match bind_listener(&tag) {
+        Ok(listener) => {
             spawn_listener(listener);
             Ok(Instance::Primary(InstanceGuard { lock_dir }))
         }
-        Err(error) => Err(error),
+        Err(error) => {
+            let _ = fs::remove_dir_all(&lock_dir);
+            Err(error)
+        }
     }
 }
 
@@ -218,6 +253,7 @@ fn base_dir() -> PathBuf {
     std::env::temp_dir()
 }
 
+#[cfg(not(windows))]
 fn user_tag() -> String {
     let raw = std::env::var("USERNAME")
         .or_else(|_| std::env::var("USER"))
@@ -233,65 +269,353 @@ fn user_tag() -> String {
     }
 }
 
-fn lock_dir_path() -> PathBuf {
-    base_dir().join(format!("quacktail-single-instance-{}.lock", user_tag()))
-}
-
-fn socket_name_with_tag(tag: &str) -> io::Result<Name<'static>> {
+/// Namespace identifier for the lock directory and IPC endpoint. On Windows it
+/// is derived from the current token's user SID and logon session; elsewhere
+/// from the environment user name.
+fn namespace_tag() -> io::Result<String> {
     #[cfg(windows)]
     {
-        use interprocess::local_socket::{GenericNamespaced, ToNsName};
-        format!("QuackTail_SingleInstance_Pipe_{tag}").to_ns_name::<GenericNamespaced>()
+        win::namespace_tag()
     }
     #[cfg(not(windows))]
     {
-        use interprocess::local_socket::{GenericFilePath, ToFsName};
-        let path = base_dir().join(format!("quacktail-single-instance-{tag}.sock"));
-        path.to_string_lossy()
-            .into_owned()
-            .to_fs_name::<GenericFilePath>()
+        Ok(user_tag())
     }
 }
 
-fn socket_name() -> io::Result<Name<'static>> {
-    socket_name_with_tag(&user_tag())
+fn lock_dir_path(tag: &str) -> PathBuf {
+    base_dir().join(format!("quacktail-single-instance-{tag}.lock"))
 }
 
-fn bind_listener() -> io::Result<LocalSocketListener> {
+#[cfg(not(windows))]
+fn socket_path(tag: &str) -> PathBuf {
+    base_dir().join(format!("quacktail-single-instance-{tag}.sock"))
+}
+
+#[cfg(not(windows))]
+fn socket_name_with_tag(tag: &str) -> io::Result<Name<'static>> {
+    use interprocess::local_socket::{GenericFilePath, ToFsName};
+    socket_path(tag)
+        .to_string_lossy()
+        .into_owned()
+        .to_fs_name::<GenericFilePath>()
+}
+
+/// Makes forwarded paths absolute against the launching process's working
+/// directory so the primary never resolves them relative to its own folder.
+fn absolutize_path(path: &Path, cwd: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        cwd.join(path)
+    }
+}
+
+fn resolve_forward_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
+    match std::env::current_dir() {
+        Ok(cwd) => paths
+            .iter()
+            .map(|path| absolutize_path(path, &cwd))
+            .collect(),
+        Err(_) => paths.to_vec(),
+    }
+}
+
+fn timeout_error() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "single-instance IPC timed out")
+}
+
+fn is_no_server(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+    )
+}
+
+struct Listener {
+    #[cfg(windows)]
+    inner: win::Listener,
+    #[cfg(not(windows))]
+    inner: LocalSocketListener,
+}
+
+impl Listener {
+    fn accept(&mut self) -> io::Result<Conn> {
+        Ok(Conn {
+            inner: self.inner.accept()?,
+        })
+    }
+}
+
+struct Conn {
+    #[cfg(windows)]
+    inner: win::Stream,
+    #[cfg(not(windows))]
+    inner: LocalSocketStream,
+}
+
+impl Conn {
+    fn read_some(&mut self, buf: &mut [u8], deadline: Instant) -> io::Result<usize> {
+        #[cfg(windows)]
+        {
+            self.inner.read_some(buf, deadline)
+        }
+        #[cfg(not(windows))]
+        {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(timeout_error());
+            }
+            if let Err(error) = self.inner.set_recv_timeout(Some(remaining)) {
+                if error.kind() != io::ErrorKind::Unsupported {
+                    return Err(error);
+                }
+            }
+            loop {
+                match self.inner.read(buf) {
+                    Ok(n) => return Ok(n),
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        return Err(timeout_error());
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+    }
+
+    fn write_some(&mut self, buf: &[u8], deadline: Instant) -> io::Result<usize> {
+        #[cfg(windows)]
+        {
+            self.inner.write_some(buf, deadline)
+        }
+        #[cfg(not(windows))]
+        {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(timeout_error());
+            }
+            if let Err(error) = self.inner.set_send_timeout(Some(remaining)) {
+                if error.kind() != io::ErrorKind::Unsupported {
+                    return Err(error);
+                }
+            }
+            loop {
+                match self.inner.write(buf) {
+                    Ok(n) => return Ok(n),
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        return Err(timeout_error());
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+    }
+
+    fn read_exact(&mut self, mut buf: &mut [u8], deadline: Instant) -> io::Result<()> {
+        while !buf.is_empty() {
+            if Instant::now() >= deadline {
+                return Err(timeout_error());
+            }
+            let n = self.read_some(buf, deadline)?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "peer closed before message completed",
+                ));
+            }
+            buf = &mut buf[n..];
+        }
+        Ok(())
+    }
+
+    fn write_all(&mut self, mut buf: &[u8], deadline: Instant) -> io::Result<()> {
+        while !buf.is_empty() {
+            if Instant::now() >= deadline {
+                return Err(timeout_error());
+            }
+            let n = self.write_some(buf, deadline)?;
+            if n == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::WriteZero,
+                    "peer closed while writing",
+                ));
+            }
+            buf = &buf[n..];
+        }
+        Ok(())
+    }
+}
+
+fn bind_listener(tag: &str) -> io::Result<Listener> {
+    #[cfg(windows)]
+    {
+        Ok(Listener {
+            inner: win::Listener::bind(tag)?,
+        })
+    }
     #[cfg(not(windows))]
     {
         // We hold the single-instance lock: any socket file at this name is a
         // leftover from a crashed process.
-        let path = base_dir().join(format!("quacktail-single-instance-{}.sock", user_tag()));
-        let _ = fs::remove_file(path);
+        let _ = fs::remove_file(socket_path(tag));
+        let listener = ListenerOptions::new()
+            .name(socket_name_with_tag(tag)?)
+            .create_sync()?;
+        Ok(Listener { inner: listener })
     }
-    let name = socket_name()?;
-    ListenerOptions::new().name(name).create_sync()
 }
 
-fn forward_with_retries(paths: &[PathBuf]) -> io::Result<bool> {
-    let name = socket_name()?;
-    for attempt in 0..CONNECT_RETRIES {
-        if send_message(&name, paths).is_ok() {
-            return Ok(true);
-        }
-        if attempt + 1 < CONNECT_RETRIES {
-            thread::sleep(CONNECT_RETRY_DELAY);
-        }
+fn connect_endpoint(tag: &str) -> io::Result<Conn> {
+    #[cfg(windows)]
+    {
+        Ok(Conn {
+            inner: win::Stream::connect(tag)?,
+        })
     }
-    Ok(false)
+    #[cfg(not(windows))]
+    {
+        let stream = LocalSocketStream::connect(socket_name_with_tag(tag)?)?;
+        Ok(Conn { inner: stream })
+    }
 }
 
-fn send_message(name: &Name<'_>, paths: &[PathBuf]) -> io::Result<()> {
-    let mut stream = LocalSocketStream::connect(name.clone())?;
-    let encoded = encode_message(paths);
-    stream.write_all(&encoded)?;
-    stream.flush()?;
-    drop(stream);
+fn encode_frame(paths: &[PathBuf]) -> Vec<u8> {
+    let payload = encode_message(paths);
+    let mut frame = Vec::with_capacity(4 + payload.len());
+    frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    frame.extend_from_slice(&payload);
+    frame
+}
+
+fn read_message_with_timeout(conn: &mut Conn, timeout: Duration) -> io::Result<Vec<PathBuf>> {
+    let deadline = Instant::now() + timeout;
+    let mut length_buf = [0u8; 4];
+    conn.read_exact(&mut length_buf, deadline)?;
+    let length = u32::from_le_bytes(length_buf) as u64;
+    if length == 0 || length > MAX_MESSAGE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid message length",
+        ));
+    }
+    let mut payload = vec![0u8; length as usize];
+    conn.read_exact(&mut payload, deadline)?;
+    decode_message(&payload)
+}
+
+fn write_message_with_timeout(
+    conn: &mut Conn,
+    paths: &[PathBuf],
+    timeout: Duration,
+) -> io::Result<()> {
+    let frame = encode_frame(paths);
+    conn.write_all(&frame, Instant::now() + timeout)
+}
+
+fn read_ack_with_timeout(conn: &mut Conn, timeout: Duration) -> io::Result<()> {
+    let deadline = Instant::now() + timeout;
+    let mut ack = [0u8; 4];
+    conn.read_exact(&mut ack, deadline)?;
+    if ack != ACK {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "bad acknowledgment",
+        ));
+    }
     Ok(())
 }
 
-fn spawn_listener(listener: LocalSocketListener) {
+fn write_ack_with_timeout(conn: &mut Conn, timeout: Duration) -> io::Result<()> {
+    conn.write_all(&ACK, Instant::now() + timeout)
+}
+
+/// Waits until the client closes its side after reading the acknowledgement.
+/// On Windows a pipe handle must stay open until the peer consumes buffered
+/// data, otherwise closing the server handle can discard the ack.
+fn wait_for_client_close(conn: &mut Conn, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    let mut byte = [0u8; 1];
+    while let Ok(n) = conn.read_some(&mut byte, deadline) {
+        if n == 0 {
+            break;
+        }
+    }
+}
+
+fn handle_connection_with_timeout(mut conn: Conn, timeout: Duration) {
+    let paths = match read_message_with_timeout(&mut conn, timeout) {
+        Ok(paths) => paths,
+        Err(_) => return,
+    };
+    crate::platform::logging::info(&format!(
+        "received {} path(s) from another launch",
+        paths.len()
+    ));
+    if let Ok(mut pending) = PENDING.lock() {
+        pending.push(paths);
+    }
+    if let Ok(slot) = REPAINT_CTX.lock() {
+        if let Some(ctx) = slot.as_ref() {
+            ctx.request_repaint();
+        }
+    }
+    if write_ack_with_timeout(&mut conn, timeout).is_err() {
+        return;
+    }
+    wait_for_client_close(&mut conn, timeout);
+}
+
+fn send_message_with_timeout(tag: &str, paths: &[PathBuf], timeout: Duration) -> io::Result<()> {
+    let mut conn = connect_endpoint(tag)?;
+    write_message_with_timeout(&mut conn, paths, timeout)?;
+    read_ack_with_timeout(&mut conn, timeout)
+}
+
+fn forward_with_retries(tag: &str, paths: &[PathBuf]) -> ForwardOutcome {
+    forward_with_options(tag, paths, IO_TIMEOUT, CONNECT_RETRIES, CONNECT_RETRY_DELAY)
+}
+
+fn forward_with_options(
+    tag: &str,
+    paths: &[PathBuf],
+    timeout: Duration,
+    retries: u32,
+    retry_delay: Duration,
+) -> ForwardOutcome {
+    let resolved = resolve_forward_paths(paths);
+    let mut transient = None;
+    for attempt in 0..retries.max(1) {
+        match send_message_with_timeout(tag, &resolved, timeout) {
+            Ok(()) => return ForwardOutcome::Delivered,
+            Err(error) => {
+                if !is_no_server(&error) {
+                    transient = Some(error);
+                }
+            }
+        }
+        if attempt + 1 < retries.max(1) {
+            thread::sleep(retry_delay);
+        }
+    }
+    match transient {
+        Some(error) => ForwardOutcome::Unavailable(error),
+        None => ForwardOutcome::NoServer,
+    }
+}
+
+fn spawn_listener(listener: Listener) {
     let spawned = thread::Builder::new()
         .name("quacktail-single-instance".to_owned())
         .spawn(move || serve(listener));
@@ -301,37 +625,572 @@ fn spawn_listener(listener: LocalSocketListener) {
     }
 }
 
-fn serve(listener: LocalSocketListener) {
-    for stream in listener.incoming() {
-        let Ok(mut stream) = stream else {
-            continue;
+fn serve(mut listener: Listener) {
+    loop {
+        let conn = match listener.accept() {
+            Ok(conn) => conn,
+            Err(error) => {
+                // Transient accept failures must not release listener
+                // ownership; keep accepting on the same listener.
+                crate::platform::logging::warn(&format!("single-instance accept failed: {error}"));
+                thread::sleep(LISTENER_RETRY_DELAY);
+                continue;
+            }
         };
-        match read_message(&mut stream) {
-            Ok(paths) => {
-                crate::platform::logging::info(&format!(
-                    "received {} path(s) from another launch",
-                    paths.len()
-                ));
-                if let Ok(mut pending) = PENDING.lock() {
-                    pending.push(paths);
-                }
-                if let Ok(slot) = REPAINT_CTX.lock() {
-                    if let Some(ctx) = slot.as_ref() {
-                        ctx.request_repaint();
-                    }
-                }
-            }
-            Err(_) => {
-                // Malformed or truncated client; keep accepting.
-            }
+        let spawned = thread::Builder::new()
+            .name("quacktail-single-instance-client".to_owned())
+            .spawn(move || handle_connection_with_timeout(conn, IO_TIMEOUT));
+        if let Err(error) = spawned {
+            crate::platform::logging::warn(&format!(
+                "single-instance client thread failed: {error}"
+            ));
         }
     }
 }
 
-fn read_message(stream: &mut LocalSocketStream) -> io::Result<Vec<PathBuf>> {
-    let mut bytes = Vec::new();
-    stream.take(MAX_MESSAGE_BYTES).read_to_end(&mut bytes)?;
-    decode_message(&bytes)
+/// Windows named-pipe transport: per-logon-session namespace derived from the
+/// process token, a user-only DACL, first-instance creation, mutual SID/logon
+/// session verification, and overlapped I/O bounded by deadlines.
+#[cfg(windows)]
+mod win {
+    use std::ffi::c_void;
+    use std::io;
+    use std::mem::size_of;
+    use std::ptr;
+    use std::time::Instant;
+
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_BROKEN_PIPE, ERROR_FILE_NOT_FOUND, ERROR_IO_PENDING,
+        ERROR_NO_DATA, ERROR_PATH_NOT_FOUND, ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED,
+        ERROR_PIPE_NOT_CONNECTED, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+        WAIT_OBJECT_0, WAIT_TIMEOUT,
+    };
+    use windows_sys::Win32::Security::{
+        AddAccessAllowedAce, GetLengthSid, GetTokenInformation, InitializeAcl,
+        InitializeSecurityDescriptor, SetSecurityDescriptorDacl, TokenStatistics, TokenUser,
+        ACCESS_ALLOWED_ACE, ACL, ACL_REVISION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
+        SECURITY_DESCRIPTOR, TOKEN_INFORMATION_CLASS, TOKEN_QUERY, TOKEN_STATISTICS, TOKEN_USER,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, ReadFile, WriteFile, FILE_ALL_ACCESS, FILE_FLAG_FIRST_PIPE_INSTANCE,
+        FILE_FLAG_OVERLAPPED, OPEN_EXISTING, PIPE_ACCESS_DUPLEX,
+    };
+    use windows_sys::Win32::System::Pipes::{
+        ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId,
+        GetNamedPipeServerProcessId, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
+        PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
+    };
+    use windows_sys::Win32::System::Threading::{
+        CreateEventW, GetCurrentProcess, OpenProcess, OpenProcessToken, WaitForSingleObject,
+        INFINITE, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+
+    use super::LISTENER_RETRY_DELAY;
+
+    const SECURITY_DESCRIPTOR_REVISION: u32 = 1;
+
+    #[derive(Clone, PartialEq, Eq)]
+    struct Identity {
+        sid: Vec<u8>,
+        auth_low: u32,
+        auth_high: i32,
+    }
+
+    struct OwnedHandle(HANDLE);
+
+    impl Drop for OwnedHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
+                unsafe {
+                    CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    // Kernel handles may be moved between threads; ownership is unique.
+    unsafe impl Send for OwnedHandle {}
+
+    struct Event(HANDLE);
+
+    impl Event {
+        fn new() -> io::Result<Self> {
+            let handle = unsafe { CreateEventW(ptr::null(), 1, 0, ptr::null()) };
+            if handle.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self(handle))
+        }
+    }
+
+    impl Drop for Event {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+
+    fn query_token(token: HANDLE, class: TOKEN_INFORMATION_CLASS) -> io::Result<Vec<u64>> {
+        let mut needed = 0u32;
+        unsafe {
+            GetTokenInformation(token, class, ptr::null_mut(), 0, &mut needed);
+        }
+        if needed == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut buffer = vec![0u64; (needed as usize).div_ceil(8)];
+        let ok = unsafe {
+            GetTokenInformation(
+                token,
+                class,
+                buffer.as_mut_ptr().cast::<c_void>(),
+                (buffer.len() * size_of::<u64>()) as u32,
+                &mut needed,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(buffer)
+    }
+
+    fn token_identity(token: &OwnedHandle) -> io::Result<Identity> {
+        let user_buffer = query_token(token.0, TokenUser)?;
+        let sid = unsafe {
+            let user = &*(user_buffer.as_ptr().cast::<TOKEN_USER>());
+            let sid_ptr = user.User.Sid;
+            if sid_ptr.is_null() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "token has no user SID",
+                ));
+            }
+            let len = GetLengthSid(sid_ptr) as usize;
+            if len == 0 || len > user_buffer.len() * size_of::<u64>() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid token SID length",
+                ));
+            }
+            std::slice::from_raw_parts(sid_ptr.cast::<u8>(), len).to_vec()
+        };
+        let stats_buffer = query_token(token.0, TokenStatistics)?;
+        let (auth_low, auth_high) = unsafe {
+            let stats = &*(stats_buffer.as_ptr().cast::<TOKEN_STATISTICS>());
+            (
+                stats.AuthenticationId.LowPart,
+                stats.AuthenticationId.HighPart,
+            )
+        };
+        Ok(Identity {
+            sid,
+            auth_low,
+            auth_high,
+        })
+    }
+
+    fn current_identity() -> io::Result<Identity> {
+        let mut token: HANDLE = ptr::null_mut();
+        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let token = OwnedHandle(token);
+        token_identity(&token)
+    }
+
+    fn process_identity(pid: u32) -> io::Result<Identity> {
+        if pid == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "invalid pipe peer process id",
+            ));
+        }
+        let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+        if process.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let process = OwnedHandle(process);
+        let mut token: HANDLE = ptr::null_mut();
+        if unsafe { OpenProcessToken(process.0, TOKEN_QUERY, &mut token) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let token = OwnedHandle(token);
+        token_identity(&token)
+    }
+
+    fn tag_for_identity(identity: &Identity) -> String {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for byte in identity
+            .sid
+            .iter()
+            .copied()
+            .chain(identity.auth_low.to_le_bytes())
+            .chain(identity.auth_high.to_le_bytes())
+        {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        format!("u{hash:016x}")
+    }
+
+    pub(super) fn namespace_tag() -> io::Result<String> {
+        let identity = current_identity()?;
+        Ok(tag_for_identity(&identity))
+    }
+
+    fn pipe_name(tag: &str) -> Vec<u16> {
+        format!(r"\\.\pipe\QuackTail_SingleInstance_{tag}")
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    fn create_pipe_instance(
+        name: &[u16],
+        identity: &Identity,
+        first: bool,
+    ) -> io::Result<OwnedHandle> {
+        let sid_len = identity.sid.len();
+        if sid_len == 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "empty SID"));
+        }
+        let mut sid_storage = vec![0u64; sid_len.div_ceil(8)];
+        unsafe {
+            ptr::copy_nonoverlapping(
+                identity.sid.as_ptr(),
+                sid_storage.as_mut_ptr().cast::<u8>(),
+                sid_len,
+            );
+        }
+        let sid_ptr = sid_storage.as_mut_ptr().cast::<c_void>() as PSID;
+
+        let acl_size =
+            size_of::<ACL>() + size_of::<ACCESS_ALLOWED_ACE>() - size_of::<u32>() + sid_len;
+        let mut acl_storage = vec![0u64; acl_size.div_ceil(8)];
+        let acl_ptr = acl_storage.as_mut_ptr().cast::<ACL>();
+        unsafe {
+            if InitializeAcl(acl_ptr, acl_size as u32, ACL_REVISION) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if AddAccessAllowedAce(acl_ptr, ACL_REVISION, FILE_ALL_ACCESS, sid_ptr) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+
+        let mut sd_storage = vec![0u64; size_of::<SECURITY_DESCRIPTOR>().div_ceil(8)];
+        let sd_ptr = sd_storage.as_mut_ptr().cast::<c_void>() as PSECURITY_DESCRIPTOR;
+        unsafe {
+            if InitializeSecurityDescriptor(sd_ptr, SECURITY_DESCRIPTOR_REVISION) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if SetSecurityDescriptorDacl(sd_ptr, 1, acl_ptr, 0) == 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd_ptr,
+            bInheritHandle: 0,
+        };
+
+        let mut open_mode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
+        if first {
+            open_mode |= FILE_FLAG_FIRST_PIPE_INSTANCE;
+        }
+        let pipe_mode =
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS;
+        let handle = unsafe {
+            CreateNamedPipeW(
+                name.as_ptr(),
+                open_mode,
+                pipe_mode,
+                PIPE_UNLIMITED_INSTANCES,
+                0,
+                0,
+                0,
+                &attributes,
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            return Err(io::Error::from_raw_os_error(
+                unsafe { GetLastError() } as i32
+            ));
+        }
+        Ok(OwnedHandle(handle))
+    }
+
+    fn open_error(code: u32) -> io::Error {
+        match code {
+            ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => {
+                io::Error::new(io::ErrorKind::NotFound, "named pipe not found")
+            }
+            ERROR_PIPE_BUSY => io::Error::new(io::ErrorKind::WouldBlock, "named pipe busy"),
+            _ => io::Error::from_raw_os_error(code as i32),
+        }
+    }
+
+    fn verify_peer_identity(
+        handle: HANDLE,
+        own: &Identity,
+        client_is_peer: bool,
+    ) -> io::Result<()> {
+        let mut pid = 0u32;
+        let ok = unsafe {
+            if client_is_peer {
+                GetNamedPipeClientProcessId(handle, &mut pid)
+            } else {
+                GetNamedPipeServerProcessId(handle, &mut pid)
+            }
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let peer = process_identity(pid)?;
+        if peer != *own {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "pipe peer account or logon session mismatch",
+            ));
+        }
+        Ok(())
+    }
+
+    fn connect_named_pipe(handle: HANDLE) -> io::Result<()> {
+        let event = Event::new()?;
+        let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+        overlapped.hEvent = event.0;
+        let ok = unsafe { ConnectNamedPipe(handle, &mut overlapped) };
+        if ok != 0 {
+            return Ok(());
+        }
+        let code = unsafe { GetLastError() };
+        match code {
+            ERROR_PIPE_CONNECTED => Ok(()),
+            ERROR_IO_PENDING => {
+                let wait = unsafe { WaitForSingleObject(event.0, INFINITE) };
+                if wait != WAIT_OBJECT_0 {
+                    return Err(io::Error::last_os_error());
+                }
+                let mut transferred = 0u32;
+                let ok = unsafe { GetOverlappedResult(handle, &overlapped, &mut transferred, 1) };
+                if ok != 0 {
+                    Ok(())
+                } else {
+                    Err(io::Error::last_os_error())
+                }
+            }
+            _ => Err(io::Error::from_raw_os_error(code as i32)),
+        }
+    }
+
+    fn wait_for_overlapped(
+        handle: HANDLE,
+        overlapped: &mut OVERLAPPED,
+        event: HANDLE,
+        deadline: Instant,
+        transferred: &mut u32,
+    ) -> io::Result<()> {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let timeout_ms = if remaining.is_zero() {
+            0
+        } else {
+            remaining.as_millis().clamp(1, u32::MAX as u128 - 1) as u32
+        };
+        let wait = unsafe { WaitForSingleObject(event, timeout_ms) };
+        if wait == WAIT_OBJECT_0 {
+            let ok = unsafe { GetOverlappedResult(handle, overlapped, transferred, 1) };
+            if ok != 0 {
+                return Ok(());
+            }
+            return Err(io::Error::last_os_error());
+        }
+        // Timed out or failed: cancel the pending I/O and reap it before the
+        // caller can reuse or drop the buffer.
+        unsafe {
+            CancelIoEx(handle, overlapped);
+            let mut cancelled = 0u32;
+            GetOverlappedResult(handle, overlapped, &mut cancelled, 1);
+        }
+        if wait == WAIT_TIMEOUT {
+            Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "named pipe I/O timed out",
+            ))
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    pub(super) struct Listener {
+        name: Vec<u16>,
+        identity: Identity,
+        pending: Option<OwnedHandle>,
+    }
+
+    impl Listener {
+        pub(super) fn bind(tag: &str) -> io::Result<Self> {
+            let identity = current_identity()?;
+            let name = pipe_name(tag);
+            let pending = create_pipe_instance(&name, &identity, true)?;
+            Ok(Self {
+                name,
+                identity,
+                pending: Some(pending),
+            })
+        }
+
+        fn create_replacement(&self, _holder: &OwnedHandle) -> OwnedHandle {
+            let mut warned = false;
+            loop {
+                match create_pipe_instance(&self.name, &self.identity, false) {
+                    Ok(handle) => return handle,
+                    Err(error) => {
+                        if !warned {
+                            crate::platform::logging::warn(&format!(
+                                "single-instance pipe recreate failed: {error}"
+                            ));
+                            warned = true;
+                        }
+                        std::thread::sleep(LISTENER_RETRY_DELAY);
+                    }
+                }
+            }
+        }
+
+        pub(super) fn accept(&mut self) -> io::Result<Stream> {
+            let Some(pending) = self.pending.take() else {
+                return Err(io::Error::new(
+                    io::ErrorKind::Other,
+                    "listener has no pending pipe instance",
+                ));
+            };
+            if let Err(error) = connect_named_pipe(pending.0) {
+                // Hold the old instance while creating its replacement so the
+                // pipe object cannot be squatted in between.
+                let replacement = self.create_replacement(&pending);
+                self.pending = Some(replacement);
+                return Err(error);
+            }
+            let connected = pending;
+            // Create the next listening instance before handing off the
+            // connected one, so a slow client never blocks later launches.
+            let replacement = self.create_replacement(&connected);
+            self.pending = Some(replacement);
+            verify_peer_identity(connected.0, &self.identity, true)?;
+            Ok(Stream { handle: connected })
+        }
+    }
+
+    pub(super) struct Stream {
+        handle: OwnedHandle,
+    }
+
+    impl Stream {
+        pub(super) fn connect(tag: &str) -> io::Result<Self> {
+            let identity = current_identity()?;
+            let name = pipe_name(tag);
+            let handle = unsafe {
+                CreateFileW(
+                    name.as_ptr(),
+                    GENERIC_READ | GENERIC_WRITE,
+                    0,
+                    ptr::null(),
+                    OPEN_EXISTING,
+                    FILE_FLAG_OVERLAPPED,
+                    ptr::null_mut(),
+                )
+            };
+            if handle == INVALID_HANDLE_VALUE {
+                let code = unsafe { GetLastError() };
+                return Err(open_error(code));
+            }
+            let handle = OwnedHandle(handle);
+            // Validate the server account and logon session before any path
+            // data is written to the pipe.
+            verify_peer_identity(handle.0, &identity, false)?;
+            Ok(Self { handle })
+        }
+
+        pub(super) fn read_some(&mut self, buf: &mut [u8], deadline: Instant) -> io::Result<usize> {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            let event = Event::new()?;
+            let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+            overlapped.hEvent = event.0;
+            let len = buf.len().min(u32::MAX as usize) as u32;
+            let mut transferred = 0u32;
+            let ok = unsafe {
+                ReadFile(
+                    self.handle.0,
+                    buf.as_mut_ptr(),
+                    len,
+                    &mut transferred,
+                    &mut overlapped,
+                )
+            };
+            if ok != 0 {
+                return Ok(transferred as usize);
+            }
+            let code = unsafe { GetLastError() };
+            if code != ERROR_IO_PENDING {
+                return match code {
+                    ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED | ERROR_NO_DATA => Ok(0),
+                    _ => Err(io::Error::from_raw_os_error(code as i32)),
+                };
+            }
+            match wait_for_overlapped(
+                self.handle.0,
+                &mut overlapped,
+                event.0,
+                deadline,
+                &mut transferred,
+            ) {
+                Ok(()) => Ok(transferred as usize),
+                Err(error) => match error.raw_os_error().map(|raw| raw as u32) {
+                    Some(ERROR_BROKEN_PIPE | ERROR_PIPE_NOT_CONNECTED | ERROR_NO_DATA) => Ok(0),
+                    _ => Err(error),
+                },
+            }
+        }
+
+        pub(super) fn write_some(&mut self, buf: &[u8], deadline: Instant) -> io::Result<usize> {
+            if buf.is_empty() {
+                return Ok(0);
+            }
+            let event = Event::new()?;
+            let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
+            overlapped.hEvent = event.0;
+            let len = buf.len().min(u32::MAX as usize) as u32;
+            let mut transferred = 0u32;
+            let ok = unsafe {
+                WriteFile(
+                    self.handle.0,
+                    buf.as_ptr(),
+                    len,
+                    &mut transferred,
+                    &mut overlapped,
+                )
+            };
+            if ok != 0 {
+                return Ok(transferred as usize);
+            }
+            let code = unsafe { GetLastError() };
+            if code != ERROR_IO_PENDING {
+                return Err(io::Error::from_raw_os_error(code as i32));
+            }
+            wait_for_overlapped(
+                self.handle.0,
+                &mut overlapped,
+                event.0,
+                deadline,
+                &mut transferred,
+            )?;
+            Ok(transferred as usize)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -346,6 +1205,14 @@ mod tests {
         let n = NEXT_TAG.fetch_add(1, Ordering::Relaxed);
         format!("test-{}-{}", std::process::id(), n)
     }
+
+    #[cfg(not(windows))]
+    fn cleanup_socket(tag: &str) {
+        let _ = fs::remove_file(socket_path(tag));
+    }
+
+    #[cfg(windows)]
+    fn cleanup_socket(_tag: &str) {}
 
     #[test]
     fn message_roundtrip_preserves_paths_and_order() {
@@ -406,29 +1273,148 @@ mod tests {
     }
 
     #[test]
+    fn relative_paths_are_resolved_against_launching_working_directory() {
+        let base = if cfg!(windows) {
+            PathBuf::from(r"C:\work\launch")
+        } else {
+            PathBuf::from("/work/launch")
+        };
+        let absolute = base.join("logs/abs.log");
+        assert_eq!(
+            absolutize_path(Path::new("logs/app.log"), &base),
+            base.join("logs/app.log")
+        );
+        assert_eq!(
+            absolutize_path(Path::new("logs/*.log"), &base),
+            base.join("logs/*.log")
+        );
+        assert_eq!(absolutize_path(&absolute, &base), absolute);
+    }
+
+    #[test]
+    fn resolve_forward_paths_makes_relative_paths_absolute() {
+        let resolved = resolve_forward_paths(&[PathBuf::from("relative.log")]);
+        assert_eq!(resolved.len(), 1);
+        assert!(resolved[0].is_absolute());
+        assert!(resolved[0].ends_with("relative.log"));
+    }
+
+    #[test]
     fn local_socket_roundtrip_delivers_message() {
         let tag = unique_tag();
-        let name = socket_name_with_tag(&tag).expect("socket name");
-        let listener = ListenerOptions::new()
-            .name(name.clone())
-            .create_sync()
-            .expect("bind");
+        let mut listener = bind_listener(&tag).expect("bind");
         let (sender, receiver) = mpsc::channel();
         let server = thread::spawn(move || {
-            let stream = listener
-                .incoming()
-                .next()
-                .expect("incoming")
-                .expect("accept");
-            let mut stream = stream;
-            sender
-                .send(read_message(&mut stream).expect("message"))
-                .unwrap();
+            let mut conn = listener.accept().expect("accept");
+            let paths = read_message_with_timeout(&mut conn, IO_TIMEOUT).expect("message");
+            sender.send(paths).unwrap();
+            write_ack_with_timeout(&mut conn, IO_TIMEOUT).expect("ack");
+            wait_for_client_close(&mut conn, IO_TIMEOUT);
         });
         let paths = vec![PathBuf::from("/tmp/a.log"), PathBuf::from("/tmp/b.log")];
-        send_message(&name, &paths).expect("send");
+        send_message_with_timeout(&tag, &paths, IO_TIMEOUT).expect("send");
         server.join().unwrap();
         assert_eq!(receiver.recv().unwrap(), paths);
+        cleanup_socket(&tag);
+    }
+
+    #[test]
+    fn sender_requires_positive_acknowledgment() {
+        let tag = unique_tag();
+        let mut listener = bind_listener(&tag).expect("bind");
+        let server = thread::spawn(move || {
+            let mut conn = listener.accept().expect("accept");
+            let paths = read_message_with_timeout(&mut conn, IO_TIMEOUT).expect("message");
+            assert_eq!(paths, vec![PathBuf::from("/tmp/no-ack.log")]);
+            // Drop without acknowledging.
+        });
+        let error = send_message_with_timeout(
+            &tag,
+            &[PathBuf::from("/tmp/no-ack.log")],
+            Duration::from_millis(300),
+        )
+        .expect_err("sender must not report success without an ack");
+        assert!(matches!(
+            error.kind(),
+            io::ErrorKind::TimedOut | io::ErrorKind::UnexpectedEof | io::ErrorKind::BrokenPipe
+        ));
+        server.join().unwrap();
+        cleanup_socket(&tag);
+    }
+
+    #[test]
+    fn stalled_client_read_times_out() {
+        let tag = unique_tag();
+        let mut listener = bind_listener(&tag).expect("bind");
+        let client_tag = tag.clone();
+        let client = thread::spawn(move || {
+            let mut conn = connect_endpoint(&client_tag).expect("connect");
+            conn.write_all(&[1, 2, 3], Instant::now() + IO_TIMEOUT)
+                .expect("partial write");
+            // Hold the connection open past the server's read deadline.
+            thread::sleep(Duration::from_millis(700));
+            drop(conn);
+        });
+        let mut server = listener.accept().expect("accept");
+        let started = Instant::now();
+        let error = read_message_with_timeout(&mut server, Duration::from_millis(200))
+            .expect_err("stalled message must fail the deadline");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(1));
+        client.join().unwrap();
+        cleanup_socket(&tag);
+    }
+
+    #[test]
+    fn transient_forward_failure_is_not_reported_as_no_server() {
+        let tag = unique_tag();
+        let mut listener = bind_listener(&tag).expect("bind");
+        let server = thread::spawn(move || {
+            let mut conn = listener.accept().expect("accept");
+            let _ = read_message_with_timeout(&mut conn, IO_TIMEOUT);
+            // Keep the connection open without acknowledging to force a timeout.
+            thread::sleep(Duration::from_millis(400));
+        });
+        let outcome = forward_with_options(
+            &tag,
+            &[PathBuf::from("/tmp/transient.log")],
+            Duration::from_millis(100),
+            1,
+            Duration::ZERO,
+        );
+        assert!(matches!(outcome, ForwardOutcome::Unavailable(_)));
+        server.join().unwrap();
+        cleanup_socket(&tag);
+    }
+
+    #[test]
+    fn stalled_client_does_not_block_next_launch() {
+        let tag = unique_tag();
+        let listener = bind_listener(&tag).expect("bind");
+        spawn_listener(listener);
+
+        let mut stalled = connect_endpoint(&tag).expect("stalled connect");
+        // Announce a valid payload length, then send only one payload byte.
+        stalled
+            .write_all(&16u32.to_le_bytes(), Instant::now() + IO_TIMEOUT)
+            .expect("partial header");
+        stalled
+            .write_all(&[0], Instant::now() + IO_TIMEOUT)
+            .expect("partial payload");
+
+        let second = std::env::temp_dir().join(format!("quacktail-second-launch-{tag}.log"));
+        let outcome = forward_with_retries(&tag, std::slice::from_ref(&second));
+        assert!(
+            matches!(outcome, ForwardOutcome::Delivered),
+            "second launch must be delivered while a client stalls"
+        );
+        let pending = take_pending();
+        assert!(
+            pending.iter().flatten().any(|path| path == &second),
+            "second launch path must be queued"
+        );
+        drop(stalled);
+        cleanup_socket(&tag);
     }
 
     #[test]
