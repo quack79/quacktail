@@ -14,6 +14,7 @@
 //! private state lives with its widgets (`Tab`, `ViewState`, `FindState`).
 
 pub mod about;
+pub mod context_menu;
 pub mod find;
 pub mod highlight_dialog;
 pub mod layout;
@@ -139,6 +140,7 @@ pub struct UiState {
     pub(crate) view_options: view_options::ViewOptionsState,
     pub(crate) startup_restore_done: bool,
     pub(crate) tab_drag: Option<usize>,
+    pub(crate) force_poll: bool,
     pub(crate) show_highlight_editor: bool,
     pub(crate) highlight_dialog: highlight_dialog::DialogState,
     pub(crate) open_error: Option<String>,
@@ -195,6 +197,7 @@ impl UiState {
             view_options: view_options::ViewOptionsState::default(),
             startup_restore_done: false,
             tab_drag: None,
+            force_poll: false,
             show_highlight_editor: false,
             highlight_dialog: highlight_dialog::DialogState::default(),
             open_error: None,
@@ -265,7 +268,7 @@ impl UiState {
         let any_follow_or_indexing = self
             .tabs
             .iter()
-            .any(|tab| tab.view.follow || tab.log.is_indexing());
+            .any(|tab| !tab.view.paused && (tab.view.follow || tab.log.is_indexing()));
         let fallback_interval = if any_follow_or_indexing {
             FOLLOW_FALLBACK_INTERVAL
         } else {
@@ -280,14 +283,18 @@ impl UiState {
 
         let watch_ctx = self.ctx.clone();
         let active_tab = self.active;
+        let force_poll = std::mem::take(&mut self.force_poll);
         for (index, tab) in self.tabs.iter_mut().enumerate() {
+            if tab.view.paused {
+                continue;
+            }
             let was_indexing = tab.log.is_indexing();
             let preview_rows = tab.log.line_count();
             let pending = tab.watcher.as_ref().is_some_and(LogWatcher::take_pending);
             // Watcher events are drained as one batch: a single poll extends by all
             // appended lines. Tabs without a working watcher (network drives) still
             // ride the fallback tick, and indexing tabs also poll on progress ticks.
-            if !(pending || fallback_due || was_indexing) {
+            if !(pending || fallback_due || was_indexing || force_poll) {
                 continue;
             }
             if tab.log.poll() {
@@ -350,10 +357,17 @@ impl UiState {
         // frequency fallback still notices missed events (network drives, rotation).
         // Only indexing requests periodic frames, for progress updates.
         if !self.tabs.is_empty() {
-            if self.tabs.iter().any(|tab| tab.log.is_indexing()) {
+            if self
+                .tabs
+                .iter()
+                .any(|tab| !tab.view.paused && tab.log.is_indexing())
+            {
                 ctx.request_repaint_after(INDEXING_REPAINT_INTERVAL);
             } else {
-                let any_follow = self.tabs.iter().any(|tab| tab.view.follow);
+                let any_follow = self
+                    .tabs
+                    .iter()
+                    .any(|tab| !tab.view.paused && tab.view.follow);
                 let interval = if any_follow {
                     FOLLOW_FALLBACK_INTERVAL
                 } else {

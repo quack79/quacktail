@@ -121,6 +121,10 @@ pub struct LogFile {
     /// Incremented each time the content is reloaded from disk (rotation,
     /// truncation, replacement, recovery, wildcard switch).
     reloads: u64,
+    /// Number of indexed lines hidden from the view by Clear.
+    display_base: usize,
+    /// Clear was requested while the initial background index was running.
+    clear_pending: bool,
     /// Throttles directory rescans while a wildcard target is being indexed.
     wildcard_last_check: Instant,
 }
@@ -322,6 +326,8 @@ impl LogFile {
             error: None,
             content: Content::Waiting,
             reloads: 0,
+            display_base: 0,
+            clear_pending: false,
             wildcard_last_check: Instant::now(),
         }
     }
@@ -337,6 +343,8 @@ impl LogFile {
             error: None,
             content: loaded.content,
             reloads: 0,
+            display_base: 0,
+            clear_pending: false,
             wildcard_last_check: Instant::now(),
         }
     }
@@ -376,6 +384,21 @@ impl LogFile {
     /// it to re-arm after rotation/replacement.
     pub fn reload_generation(&self) -> u64 {
         self.reloads
+    }
+
+    /// Number of indexed lines hidden from the view by [`Self::clear`]; visible
+    /// line numbers continue from here.
+    pub fn display_base(&self) -> usize {
+        self.display_base
+    }
+
+    /// Hides the lines currently in the view without rescanning or discarding
+    /// the index (C# `TailForm.clearLogToolStripMenuItem_Click`). Lines appended
+    /// afterwards appear with continuing line numbers; a reload resets the
+    /// offset.
+    pub fn clear(&mut self) {
+        self.display_base = self.raw_line_count();
+        self.clear_pending = matches!(self.content, Content::Loading(_));
     }
 
     /// Returns an independent reader over the content currently indexed by this
@@ -422,18 +445,21 @@ impl LogFile {
             error: None,
             content,
             reloads: 0,
+            display_base: self.display_base,
+            clear_pending: self.clear_pending,
             wildcard_last_check: Instant::now(),
         })
     }
 
     /// Cheap status snapshot for the status bar.
     pub fn status(&self) -> FileStatus {
-        let (line_count, size_bytes, is_gzip) = match &self.content {
-            Content::Plain(plain) => (plain.line_count, plain.indexed_len, false),
-            Content::Gzip(gzip) => (gzip.lines.len(), gzip.disk_len, true),
-            Content::Loading(loading) => (loading.tail_lines.len(), loading.file_len, false),
-            Content::Waiting => (0, 0, false),
+        let (size_bytes, is_gzip) = match &self.content {
+            Content::Plain(plain) => (plain.indexed_len, false),
+            Content::Gzip(gzip) => (gzip.disk_len, true),
+            Content::Loading(loading) => (loading.file_len, false),
+            Content::Waiting => (0, false),
         };
+        let line_count = self.line_count();
         FileStatus {
             path: self.path.clone(),
             encoding: self.encoding,
@@ -447,14 +473,22 @@ impl LogFile {
         }
     }
 
-    /// Total number of indexed lines.
-    pub fn line_count(&self) -> usize {
+    fn raw_line_count(&self) -> usize {
         match &self.content {
             Content::Plain(plain) => plain.line_count,
             Content::Gzip(gzip) => gzip.lines.len(),
             Content::Loading(loading) => loading.tail_lines.len(),
             Content::Waiting => 0,
         }
+    }
+
+    /// Total number of lines visible in the view (indexed lines minus any
+    /// hidden by [`Self::clear`]).
+    pub fn line_count(&self) -> usize {
+        if self.clear_pending && matches!(self.content, Content::Loading(_)) {
+            return 0;
+        }
+        self.raw_line_count().saturating_sub(self.display_base)
     }
 
     /// Whether the initial background index is still being built.
@@ -479,23 +513,27 @@ impl LogFile {
 
     /// Returns decoded line `index` (0-based, terminator stripped), or `None` when out of range.
     pub fn line(&mut self, index: usize) -> Option<String> {
+        if index >= self.line_count() {
+            return None;
+        }
+        let absolute = self.display_base.saturating_add(index);
         match &mut self.content {
-            Content::Gzip(gzip) => gzip.lines.get(index).cloned(),
-            Content::Loading(loading) => loading.tail_lines.get(index).cloned(),
+            Content::Gzip(gzip) => gzip.lines.get(absolute).cloned(),
+            Content::Loading(loading) => loading.tail_lines.get(absolute).cloned(),
             Content::Waiting => None,
             Content::Plain(plain) => {
-                if index >= plain.line_count {
+                if absolute >= plain.line_count {
                     return None;
                 }
                 let kind = self.encoding;
-                let block = index / CHECKPOINT_INTERVAL;
+                let block = absolute / CHECKPOINT_INTERVAL;
                 let file = self.file.as_mut()?;
                 if let Err(err) = plain.ensure_block(file, kind, block) {
                     self.error = Some(err);
                     return None;
                 }
                 let base = block * CHECKPOINT_INTERVAL;
-                plain.cache.get(block)?.get(index - base).cloned()
+                plain.cache.get(block)?.get(absolute - base).cloned()
             }
         }
     }
@@ -506,32 +544,46 @@ impl LogFile {
         if count == 0 {
             return Vec::new();
         }
+        let visible = self.line_count();
+        if start >= visible {
+            return Vec::new();
+        }
+        let end_visible = start.saturating_add(count).min(visible);
+        let absolute_start = self.display_base.saturating_add(start);
+        let absolute_end = self.display_base.saturating_add(end_visible);
+        let absolute_count = absolute_end - absolute_start;
         match &mut self.content {
             Content::Gzip(gzip) => {
-                if start >= gzip.lines.len() {
+                if absolute_start >= gzip.lines.len() {
                     return Vec::new();
                 }
-                let end = start.saturating_add(count).min(gzip.lines.len());
-                gzip.lines[start..end].to_vec()
+                let end = absolute_start
+                    .saturating_add(absolute_count)
+                    .min(gzip.lines.len());
+                gzip.lines[absolute_start..end].to_vec()
             }
             Content::Loading(loading) => {
-                if start >= loading.tail_lines.len() {
+                if absolute_start >= loading.tail_lines.len() {
                     return Vec::new();
                 }
-                let end = start.saturating_add(count).min(loading.tail_lines.len());
-                loading.tail_lines[start..end].to_vec()
+                let end = absolute_start
+                    .saturating_add(absolute_count)
+                    .min(loading.tail_lines.len());
+                loading.tail_lines[absolute_start..end].to_vec()
             }
             Content::Waiting => Vec::new(),
             Content::Plain(plain) => {
-                if start >= plain.line_count {
+                if absolute_start >= plain.line_count {
                     return Vec::new();
                 }
                 let Some(file) = self.file.as_mut() else {
                     return Vec::new();
                 };
-                let end = start.saturating_add(count).min(plain.line_count);
-                let mut result = Vec::with_capacity(end - start);
-                let mut index = start;
+                let end = absolute_start
+                    .saturating_add(absolute_count)
+                    .min(plain.line_count);
+                let mut result = Vec::with_capacity(end - absolute_start);
+                let mut index = absolute_start;
                 let kind = self.encoding;
                 while index < end {
                     let block = index / CHECKPOINT_INTERVAL;
@@ -623,6 +675,8 @@ impl LogFile {
         self.error = None;
         self.encoding = self.forced_encoding.unwrap_or(EncodingKind::Utf8);
         self.content = Content::Waiting;
+        self.display_base = 0;
+        self.clear_pending = false;
         self.reloads = self.reloads.wrapping_add(1);
     }
 
@@ -830,10 +884,18 @@ impl LogFile {
                             return self.start_lazy_reload_and_report();
                         }
                         if let Err(err) = plain.extend(file, kind, len) {
+                            if self.clear_pending {
+                                self.display_base = plain.line_count;
+                                self.clear_pending = false;
+                            }
                             self.content = Content::Plain(plain);
                             self.error = Some(err);
                             return true;
                         }
+                    }
+                    if self.clear_pending {
+                        self.display_base = plain.line_count;
+                        self.clear_pending = false;
                     }
                     self.content = Content::Plain(plain);
                     self.error = None;
@@ -885,6 +947,8 @@ impl LogFile {
         self.identity = Some(loaded.identity);
         self.content = loaded.content;
         self.error = None;
+        self.display_base = 0;
+        self.clear_pending = false;
         self.reloads = self.reloads.wrapping_add(1);
     }
 
@@ -2016,6 +2080,99 @@ mod tests {
         assert_eq!(log.line_count(), 4);
         assert_eq!(log.lines(0, 5), vec!["a", "b", "c", "d"]);
         assert!(!log.poll());
+    }
+
+    #[test]
+    fn clear_hides_visible_lines_and_continues_numbering() {
+        let dir = TempDir::new("clear");
+        let path = dir.file("clear.log");
+        fs::write(&path, b"one\ntwo\nthree\n").unwrap();
+
+        let mut log = LogFile::open(&path).unwrap();
+        assert_eq!(log.display_base(), 0);
+        log.clear();
+        assert_eq!(log.display_base(), 3);
+        assert_eq!(log.line_count(), 0);
+        assert_eq!(log.line(0), None);
+        assert!(log.lines(0, 5).is_empty());
+        assert_eq!(log.status().line_count, 0);
+
+        append(&path, b"four\nfive\n");
+        assert!(log.poll());
+        assert_eq!(log.line_count(), 2);
+        assert_eq!(log.line(0).as_deref(), Some("four"));
+        assert_eq!(log.lines(0, 5), vec!["four", "five"]);
+        assert_eq!(log.status().line_count, 2);
+
+        // A reload (rotation/Reopen) resets the hidden offset.
+        log.reload();
+        assert_eq!(log.display_base(), 0);
+        assert_eq!(log.line_count(), 5);
+        assert_eq!(log.line(0).as_deref(), Some("one"));
+    }
+
+    #[test]
+    fn clear_during_lazy_indexing_hides_the_rest_of_the_file() {
+        let dir = TempDir::new("clear-lazy");
+        let path = dir.file("clear-lazy.log");
+        let mut content = String::new();
+        for i in 0..4000 {
+            content.push_str(&format!("row-{i}\n"));
+        }
+        fs::write(&path, content).unwrap();
+
+        let mut log = LogFile::open_lazy(&path).unwrap();
+        assert!(log.is_indexing());
+        log.clear();
+        assert_eq!(log.line_count(), 0);
+        wait_until_indexed(&mut log);
+        assert_eq!(log.line_count(), 0);
+        assert_eq!(log.display_base(), 4000);
+
+        append(&path, b"fresh\n");
+        assert!(log.poll());
+        assert_eq!(log.line_count(), 1);
+        assert_eq!(log.line(0).as_deref(), Some("fresh"));
+    }
+
+    #[test]
+    fn clear_on_rotation_restarts_from_zero() {
+        let dir = TempDir::new("clear-rotate");
+        let path = dir.file("clear-rotate.log");
+        fs::write(&path, b"old-one\nold-two\n").unwrap();
+        let mut log = LogFile::open_lazy(&path).unwrap();
+        wait_until_indexed(&mut log);
+        log.clear();
+        assert_eq!(log.line_count(), 0);
+
+        let moved = dir.file("clear-rotate.log.1");
+        fs::rename(&path, &moved).unwrap();
+        fs::write(&path, b"new-one\nnew-two\nnew-three\n").unwrap();
+        assert!(log.poll());
+        wait_until_indexed(&mut log);
+        assert_eq!(log.display_base(), 0);
+        assert_eq!(log.line_count(), 3);
+        assert_eq!(log.lines(0, 5), vec!["new-one", "new-two", "new-three"]);
+    }
+
+    #[test]
+    fn clear_on_gzip_snapshot_hides_all_lines() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+
+        let dir = TempDir::new("clear-gzip");
+        let path = dir.file("clear.gz");
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(b"g-one\ng-two\n").unwrap();
+        fs::write(&path, encoder.finish().unwrap()).unwrap();
+
+        let mut log = LogFile::open(&path).unwrap();
+        assert_eq!(log.line_count(), 2);
+        log.clear();
+        assert_eq!(log.display_base(), 2);
+        assert_eq!(log.line_count(), 0);
+        assert_eq!(log.line(0), None);
+        assert!(log.lines(0, 5).is_empty());
     }
 
     #[test]
