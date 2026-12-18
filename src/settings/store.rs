@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 //! Settings persistence: atomic JSON writes with corrupt-file fallback.
 
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::config::{AppSettings, ThemeMode};
 use crate::settings::paths;
@@ -72,26 +73,7 @@ impl SettingsStore {
     pub fn save(&self, settings: &AppSettings) -> io::Result<()> {
         let mut data = serde_json::to_vec_pretty(settings).map_err(io::Error::other)?;
         data.push(b'\n');
-
-        if let Some(parent) = self.path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
-            }
-        }
-
-        let tmp = temp_path(&self.path);
-        let result = (|| -> io::Result<()> {
-            let mut file = File::create(&tmp)?;
-            file.write_all(&data)?;
-            file.sync_all()?;
-            drop(file);
-            fs::rename(&tmp, &self.path)
-        })();
-
-        if result.is_err() {
-            let _ = fs::remove_file(&tmp);
-        }
-        result
+        write_atomic(&self.path, &data)
     }
 
     /// Load just the theme, defaulting to `ThemeMode::System`.
@@ -107,13 +89,69 @@ impl SettingsStore {
     }
 }
 
-fn temp_path(path: &Path) -> PathBuf {
-    let mut name = path
+/// Creates a fresh exclusive sibling temp file for `path` and returns its path.
+fn create_temp(path: &Path) -> io::Result<(File, PathBuf)> {
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty());
+    if let Some(parent) = parent {
+        fs::create_dir_all(parent)?;
+    }
+    let name = path
         .file_name()
         .map(|name| name.to_os_string())
         .unwrap_or_default();
-    name.push(format!(".{}.tmp", std::process::id()));
-    path.with_file_name(name)
+    for _ in 0..32 {
+        let attempt = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let mut candidate_name = name.clone();
+        candidate_name.push(format!(".{}.{attempt}.tmp", std::process::id()));
+        let candidate = match parent {
+            Some(parent) => parent.join(&candidate_name),
+            None => PathBuf::from(&candidate_name),
+        };
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((file, candidate)),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not create a unique temporary file",
+    ))
+}
+
+/// Writes `data` to a sibling temp file, flushes it and renames it over `path`.
+/// The existing destination is left untouched when writing or renaming fails.
+pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> io::Result<()> {
+    write_atomic_with(path, data, |file, data| {
+        file.write_all(data)?;
+        file.sync_all()
+    })
+}
+
+/// Fault-injectable core of [`write_atomic`]: `write` fills the temp file.
+fn write_atomic_with(
+    path: &Path,
+    data: &[u8],
+    write: impl FnOnce(&mut File, &[u8]) -> io::Result<()>,
+) -> io::Result<()> {
+    let (mut file, tmp) = create_temp(path)?;
+    let result = (|| -> io::Result<()> {
+        let write_result = write(&mut file, data);
+        drop(file);
+        write_result?;
+        fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
 }
 
 #[cfg(test)]
@@ -400,6 +438,27 @@ mod tests {
         store.save_theme(ThemeMode::Light).unwrap();
         assert_eq!(store.load_theme(), ThemeMode::Light);
         assert_eq!(store.load().recent_files, vec![PathBuf::from("keep.log")]);
+    }
+
+    #[test]
+    fn atomic_write_keeps_old_file_on_short_write_and_io_error() {
+        let dir = TempDir::new();
+        let file = dir.file();
+        let old = b"{\"theme\":\"dark\"}\n";
+        fs::write(&file, old).unwrap();
+
+        let error = write_atomic_with(&file, b"new settings that never land", |f, data| {
+            f.write_all(&data[..4])?;
+            Err(io::Error::other("simulated full disk"))
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::Other);
+        assert_eq!(fs::read(&file).unwrap(), old);
+        assert_eq!(dir_entries(&dir.path), vec!["quacktail.json"]);
+
+        write_atomic(&file, b"new\n").unwrap();
+        assert_eq!(fs::read(&file).unwrap(), b"new\n");
+        assert_eq!(dir_entries(&dir.path), vec!["quacktail.json"]);
     }
 
     #[test]

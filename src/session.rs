@@ -73,7 +73,8 @@ pub fn ensure_session_extension(path: &Path) -> PathBuf {
     }
 }
 
-/// Resolves relative view paths against the folder holding the session file.
+/// Resolves relative view paths against `base_dir`, preserving filename
+/// wildcard components (`service-*.log`).
 pub fn resolve_view_paths(config: &mut SessionConfig, base_dir: &Path) {
     for view in &mut config.views {
         if view.path.is_relative() {
@@ -82,9 +83,16 @@ pub fn resolve_view_paths(config: &mut SessionConfig, base_dir: &Path) {
     }
 }
 
-/// Writes `config` as pretty JSON to `path`.
+/// Writes `config` as pretty JSON to `path` atomically (sibling temp file then
+/// rename) so an interrupted save leaves any existing session intact. Relative
+/// view paths are stored absolute so the session means the same logs wherever
+/// it is reopened.
 pub fn save_session_file(path: &Path, config: &SessionConfig) -> Result<(), String> {
-    let mut data = serde_json::to_vec_pretty(config)
+    let mut config = config.clone();
+    if let Ok(cwd) = std::env::current_dir() {
+        resolve_view_paths(&mut config, &cwd);
+    }
+    let mut data = serde_json::to_vec_pretty(&config)
         .map_err(|err| format!("Could not serialize session: {err}"))?;
     data.push(b'\n');
     if let Some(parent) = path.parent() {
@@ -93,7 +101,8 @@ pub fn save_session_file(path: &Path, config: &SessionConfig) -> Result<(), Stri
                 .map_err(|err| format!("Could not create {}: {err}", parent.display()))?;
         }
     }
-    fs::write(path, data).map_err(|err| format!("Could not write {}: {err}", path.display()))
+    crate::settings::store::write_atomic(path, &data)
+        .map_err(|err| format!("Could not write {}: {err}", path.display()))
 }
 
 /// Reads a session file and resolves its relative paths against its folder.
@@ -101,7 +110,10 @@ pub fn load_session_file(path: &Path) -> Result<SessionConfig, String> {
     let bytes = fs::read(path).map_err(|err| format!("Could not read session: {err}"))?;
     let mut config: SessionConfig = serde_json::from_slice(&bytes)
         .map_err(|err| format!("Not a valid QuackTail session file: {err}"))?;
-    let base_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let base_dir = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     resolve_view_paths(&mut config, base_dir);
     Ok(config)
 }
@@ -162,7 +174,8 @@ pub fn skipped_note(skipped: &[PathBuf]) -> String {
     )
 }
 
-/// Snapshot of the current views, selection, layout and window flags.
+/// Snapshot of the current views, selection, layout and window flags. Relative
+/// tab paths are made absolute so the snapshot keeps pointing at the same logs.
 pub(crate) fn build_session_config(state: &UiState) -> SessionConfig {
     let views = state
         .tabs
@@ -177,12 +190,16 @@ pub(crate) fn build_session_config(state: &UiState) -> SessionConfig {
         .active
         .unwrap_or(0)
         .min(state.tabs.len().saturating_sub(1));
-    SessionConfig {
+    let mut config = SessionConfig {
         views,
         selected_tab,
         layout: state.layout,
         always_on_top: state.always_on_top,
+    };
+    if let Ok(cwd) = std::env::current_dir() {
+        resolve_view_paths(&mut config, &cwd);
     }
+    config
 }
 
 /// Adds the session's views as tabs, restores layout/always-on-top and selects
@@ -326,6 +343,10 @@ fn save_session_to_path(state: &mut UiState, path: &Path) {
     }
 }
 
+/// Opens session file(s) through the shared loader: full view options (titles,
+/// fonts, colours, rules, encoding, quick filters), layout, always-on-top and
+/// selected tab, recording each opened session in Recent. Used by file dialogs,
+/// Recent and command-line/forwarded launches.
 pub(crate) fn open_session_paths(state: &mut UiState, paths: &[PathBuf]) {
     let total = paths.len();
     let mut loaded = 0usize;
@@ -475,11 +496,167 @@ mod tests {
         config.views.push(ViewConfig::new("local.log"));
         config.views.push(ViewConfig::new(&log));
         let file = nested.join("relative.qtsession");
-        save_session_file(&file, &config).unwrap();
+        // Legacy/hand-written session JSON with relative paths still resolves
+        // against the folder holding the session file.
+        fs::write(&file, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
 
         let loaded = load_session_file(&file).unwrap();
         assert_eq!(loaded.views[0].path, log);
         assert_eq!(loaded.views[1].path, log);
+    }
+
+    #[test]
+    fn saving_session_resolves_relative_paths_to_absolute() {
+        let dir = TempDir::new();
+        let other = dir.path.join("other");
+        fs::create_dir_all(&other).unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        let mut config = SessionConfig::default();
+        config.views.push(ViewConfig::new("logs/app.log"));
+        config.views.push(ViewConfig::new("logs/service-*.log"));
+        let file = other.join("saved.qtsession");
+        save_session_file(&file, &config).unwrap();
+
+        let loaded = load_session_file(&file).unwrap();
+        assert_eq!(loaded.views[0].path, cwd.join("logs/app.log"));
+        assert_eq!(
+            loaded.views[1].path,
+            cwd.join("logs/service-*.log"),
+            "wildcard filename components are preserved"
+        );
+        let raw = fs::read_to_string(&file).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert!(
+            Path::new(json["views"][0]["path"].as_str().unwrap()).is_absolute(),
+            "saved JSON stores an absolute path: {raw}"
+        );
+    }
+
+    #[test]
+    fn build_session_config_absolutizes_relative_tab_paths() {
+        let dir = TempDir::new();
+        let log = dir.path.join("app.log");
+        fs::write(&log, "line\n").unwrap();
+        let mut state = crate::ui::test_state(crate::config::AppSettings::default(), None);
+        state.open_path(log.clone());
+        state.tabs[0].path = PathBuf::from("rel/change-*.log");
+        let config = build_session_config(&state);
+        assert_eq!(
+            config.views[0].path,
+            std::env::current_dir().unwrap().join("rel/change-*.log")
+        );
+    }
+
+    #[test]
+    fn saving_over_existing_session_replaces_it_without_leftover_temp() {
+        let dir = TempDir::new();
+        let file = dir.path.join("existing.qtsession");
+        let first = sample_session(&dir.path);
+        save_session_file(&file, &first).unwrap();
+
+        let mut second = sample_session(&dir.path);
+        second.selected_tab = 0;
+        second.views.pop();
+        save_session_file(&file, &second).unwrap();
+
+        assert_eq!(load_session_file(&file).unwrap(), second);
+        let names: Vec<String> = fs::read_dir(&dir.path)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, vec!["existing.qtsession"]);
+    }
+
+    #[test]
+    fn failed_session_save_leaves_no_temp_and_reports_error() {
+        let dir = TempDir::new();
+        // Parent path is a regular file, so creating the session directory fails.
+        let blocker = dir.path.join("not-a-folder");
+        fs::write(&blocker, "x").unwrap();
+        let file = blocker.join("session.qtsession");
+        let error = save_session_file(&file, &sample_session(&dir.path)).unwrap_err();
+        assert!(error.contains("Could not create"), "{error}");
+        assert_eq!(fs::read_to_string(&blocker).unwrap(), "x");
+    }
+
+    #[test]
+    fn open_session_file_applies_full_saved_view_settings() {
+        let dir = TempDir::new();
+        let log = dir.path.join("utf16.log");
+        let mut bytes = Vec::new();
+        for unit in "first\nsecond\n".encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        fs::write(&log, bytes).unwrap();
+
+        let mut view = ViewConfig::new(&log);
+        view.encoding = Some("UTF-16 LE".into());
+        view.title = Some("Custom title".into());
+        view.font.size = 22.0;
+        view.font.family = Some("proportional".into());
+        view.colors.background = Some(HexColor([9, 8, 7]));
+        view.keywords.push(crate::config::KeywordRule {
+            keyword: "ERROR".into(),
+            log_hit_counter: true,
+            ..Default::default()
+        });
+        view.quick_keyword = "timeout".into();
+        view.quick_filter = true;
+        view.quick_highlight = true;
+        let session = SessionConfig {
+            views: vec![view.clone()],
+            selected_tab: 0,
+            layout: LayoutMode::TileVertical,
+            always_on_top: true,
+        };
+        let file = dir.path.join("views.qtsession");
+        save_session_file(&file, &session).unwrap();
+
+        let mut state = crate::ui::test_state(crate::config::AppSettings::default(), None);
+        open_session_paths(&mut state, std::slice::from_ref(&file));
+
+        assert!(state.open_error.is_none(), "{:?}", state.open_error);
+        assert_eq!(state.tabs.len(), 1);
+        assert_eq!(state.active, Some(0));
+        assert_eq!(state.layout, LayoutMode::TileVertical);
+        assert!(state.always_on_top);
+        let tab = &state.tabs[0];
+        assert_eq!(tab.config.title.as_deref(), Some("Custom title"));
+        assert_eq!(tab.config.font, view.font);
+        assert_eq!(tab.config.colors, view.colors);
+        assert_eq!(tab.config.keywords, view.keywords);
+        assert_eq!(tab.config.encoding.as_deref(), Some("UTF-16 LE"));
+        assert_eq!(
+            tab.log.forced_encoding(),
+            Some(crate::engine::EncodingKind::Utf16Le)
+        );
+        assert!(tab.config.quick_filter);
+        assert!(tab.config.quick_highlight);
+        assert_eq!(tab.config.quick_keyword, "timeout");
+        assert!(state
+            .settings
+            .recent_files
+            .iter()
+            .any(|entry| entry == &file));
+    }
+
+    #[test]
+    fn open_session_paths_reports_missing_and_invalid_files() {
+        let dir = TempDir::new();
+        let mut state = crate::ui::test_state(crate::config::AppSettings::default(), None);
+        let missing = dir.path.join("missing.qtsession");
+        open_session_paths(&mut state, &[missing]);
+        let report = state.session.report.take().unwrap();
+        assert!(report.contains("Could not read session"), "{report}");
+
+        let bad = dir.path.join("bad.qtsession");
+        fs::write(&bad, "{ not json").unwrap();
+        open_session_paths(&mut state, &[bad]);
+        let report = state.session.report.take().unwrap();
+        assert!(
+            report.contains("Not a valid QuackTail session file"),
+            "{report}"
+        );
     }
 
     #[test]

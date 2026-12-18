@@ -10,7 +10,7 @@ use std::time::Instant;
 use eframe::egui::{self, Key, Modifiers, Ui};
 
 use crate::actions::{Action, ActionId, ActionRegistry, Menu, MenuPlacement, Shortcut};
-use crate::config::{LayoutMode, ViewConfig, ViewDefaults};
+use crate::config::{LayoutMode, ViewConfig};
 use crate::engine::watch::LogWatcher;
 use crate::engine::{EncodingKind, LogFile};
 use crate::filter::FilterIndex;
@@ -268,7 +268,7 @@ impl UiState {
                 self.next_tab_id += 1;
                 let id = self.next_tab_id;
                 let watcher = create_log_watcher(&path, &self.ctx);
-                let config = ViewConfig::with_defaults(&path, &ViewDefaults::default());
+                let config = ViewConfig::with_defaults(&path, &self.settings.defaults);
                 crate::recent::record_recent(self, &path);
                 self.tabs.push(Tab::new(id, path, log, watcher, config));
                 let index = self.tabs.len() - 1;
@@ -725,6 +725,63 @@ mod tests {
         apply_view_config(&mut tab, ViewConfig::new(&path));
         assert_eq!(tab.log.forced_encoding(), None);
         assert_eq!(tab.config.encoding, None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn new_tab_uses_saved_defaults_immediately_and_after_restart() {
+        use crate::config::{AppSettings, HexColor, KeywordRule};
+        use crate::settings::SettingsStore;
+        use crate::ui::test_state;
+
+        let dir = std::env::temp_dir().join(format!(
+            "quacktail-tabs-defaults-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let log_a = dir.join("a.log");
+        let log_b = dir.join("b.log");
+        fs::write(&log_a, "a\n").unwrap();
+        fs::write(&log_b, "b\n").unwrap();
+        let store = SettingsStore::at(dir.join("quacktail.json"));
+
+        let mut default_view = ViewConfig::new("placeholder.log");
+        default_view.font.size = 21.0;
+        default_view.font.family = Some("proportional".into());
+        default_view.colors.background = Some(HexColor([1, 2, 3]));
+        default_view.keywords.push(KeywordRule {
+            keyword: "ERROR".into(),
+            ..Default::default()
+        });
+        default_view.title_match_filename = true;
+        let expected = default_view.to_defaults();
+
+        // Save as Default updates in-memory settings: a new tab opened right
+        // away uses them.
+        let mut state = test_state(AppSettings::default(), Some(store.clone()));
+        state.settings.defaults = expected.clone();
+        state.persist_settings();
+        state.open_path(log_a);
+        assert_eq!(state.tabs.len(), 1);
+        let tab = &state.tabs[0];
+        assert_eq!(tab.config.font, default_view.font);
+        assert_eq!(tab.config.colors, default_view.colors);
+        assert_eq!(tab.config.keywords, default_view.keywords);
+        assert!(tab.config.title_match_filename);
+
+        // After restart the persisted defaults drive new tabs as well.
+        let mut restarted = test_state(store.load(), Some(store));
+        restarted.open_path(log_b);
+        assert_eq!(restarted.tabs.len(), 1);
+        let tab = &restarted.tabs[0];
+        assert_eq!(tab.config.font, default_view.font);
+        assert_eq!(tab.config.colors, default_view.colors);
+        assert_eq!(tab.config.keywords, default_view.keywords);
+        assert!(tab.config.title_match_filename);
         let _ = fs::remove_dir_all(&dir);
     }
 

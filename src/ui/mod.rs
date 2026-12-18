@@ -532,6 +532,40 @@ impl UiState {
     }
 }
 
+/// Headless state for tests that exercise tab/session plumbing without a GUI.
+#[cfg(test)]
+#[allow(dead_code)]
+pub(crate) fn test_state(settings: AppSettings, settings_store: Option<SettingsStore>) -> UiState {
+    UiState {
+        ctx: egui::Context::default(),
+        tabs: Vec::new(),
+        active: None,
+        next_tab_id: 0,
+        theme: Theme::Dark,
+        theme_mode: settings.theme,
+        settings,
+        settings_store,
+        always_on_top: false,
+        window_restore_done: false,
+        window_skip_tracking: 0,
+        layout: LayoutMode::None,
+        status_note: None,
+        session: session::SessionState::default(),
+        view_options: view_options::ViewOptionsState::default(),
+        startup_restore_done: false,
+        tab_drag: None,
+        force_poll: false,
+        show_highlight_editor: false,
+        highlight_dialog: highlight_dialog::DialogState::default(),
+        open_error: None,
+        timing: None,
+        open_dialog: None,
+        last_fallback_poll: Instant::now(),
+        frame: 0,
+        actions: ActionRegistry::new(),
+    }
+}
+
 /// Formats an integer with `,` thousands separators for labels and diagnostics.
 pub(crate) fn format_thousands(value: usize) -> String {
     let digits = value.to_string();
