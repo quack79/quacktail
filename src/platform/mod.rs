@@ -2,6 +2,7 @@
 //! Platform integration: command line, application/crash logging, single
 //! instance hand-off, update checks and opening links.
 
+pub mod cli;
 pub mod logging;
 pub mod single_instance;
 pub mod update;

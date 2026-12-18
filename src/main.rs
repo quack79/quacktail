@@ -1,12 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::path::PathBuf;
 use std::time::Instant;
 
 use eframe::egui;
 use quacktail::app;
-use quacktail::platform::{logging, single_instance};
+use quacktail::platform::{cli, logging, single_instance};
 
 /// RGBA window icon decoded from the bundled 256×256 PNG at compile time.
 fn window_icon() -> egui::IconData {
@@ -21,14 +20,29 @@ fn window_icon() -> egui::IconData {
 
 fn main() -> eframe::Result {
     logging::install_panic_hook();
+    let started = Instant::now();
+
+    let launch_args = match cli::parse_args(std::env::args_os().skip(1)) {
+        cli::Command::Help => {
+            cli::write_console_output(&cli::help_text());
+            return Ok(());
+        }
+        cli::Command::Version => {
+            let mut text = cli::version_text();
+            text.push('\n');
+            cli::write_console_output(&text);
+            return Ok(());
+        }
+        cli::Command::Run(args) => args,
+    };
+
     logging::info(&format!(
         "QuackTail {} starting",
         quacktail::platform::VERSION
     ));
 
-    // Any positional arguments are opened as tabs at startup; a second launch
-    // forwards them to the running window and exits.
-    let paths: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    let paths: Vec<std::path::PathBuf> = launch_args.iter().map(|arg| arg.path().clone()).collect();
+    // A second launch forwards its paths to the running window and exits.
     let _instance_guard = match single_instance::acquire(&paths) {
         Ok(single_instance::Instance::Secondary) => return Ok(()),
         Ok(single_instance::Instance::Primary(guard)) => Some(guard),
@@ -38,7 +52,6 @@ fn main() -> eframe::Result {
         }
     };
 
-    let started = Instant::now();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("QuackTail")
@@ -57,7 +70,7 @@ fn main() -> eframe::Result {
             if std::env::var_os("QUACKTAIL_TIMING").is_some() {
                 app.enable_timing(started);
             }
-            app.open_files(paths);
+            app.open_launch_args(launch_args);
             Ok(Box::new(app))
         }),
     );

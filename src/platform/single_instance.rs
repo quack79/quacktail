@@ -133,10 +133,7 @@ pub fn decode_message(mut bytes: &[u8]) -> io::Result<Vec<PathBuf>> {
     }
     let count = read_u32(&mut bytes)? as usize;
     if count > MAX_PATHS {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "too many paths",
-        ));
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "too many paths"));
     }
     let mut paths = Vec::with_capacity(count);
     for _ in 0..count {
@@ -250,7 +247,9 @@ fn socket_name_with_tag(tag: &str) -> io::Result<Name<'static>> {
     {
         use interprocess::local_socket::{GenericFilePath, ToFsName};
         let path = base_dir().join(format!("quacktail-single-instance-{tag}.sock"));
-        path.to_string_lossy().into_owned().to_fs_name::<GenericFilePath>()
+        path.to_string_lossy()
+            .into_owned()
+            .to_fs_name::<GenericFilePath>()
     }
 }
 
@@ -259,6 +258,13 @@ fn socket_name() -> io::Result<Name<'static>> {
 }
 
 fn bind_listener() -> io::Result<LocalSocketListener> {
+    #[cfg(not(windows))]
+    {
+        // We hold the single-instance lock: any socket file at this name is a
+        // leftover from a crashed process.
+        let path = base_dir().join(format!("quacktail-single-instance-{}.sock", user_tag()));
+        let _ = fs::remove_file(path);
+    }
     let name = socket_name()?;
     ListenerOptions::new().name(name).create_sync()
 }
@@ -409,9 +415,15 @@ mod tests {
             .expect("bind");
         let (sender, receiver) = mpsc::channel();
         let server = thread::spawn(move || {
-            let stream = listener.incoming().next().expect("incoming").expect("accept");
+            let stream = listener
+                .incoming()
+                .next()
+                .expect("incoming")
+                .expect("accept");
             let mut stream = stream;
-            sender.send(read_message(&mut stream).expect("message")).unwrap();
+            sender
+                .send(read_message(&mut stream).expect("message"))
+                .unwrap();
         });
         let paths = vec![PathBuf::from("/tmp/a.log"), PathBuf::from("/tmp/b.log")];
         send_message(&name, &paths).expect("send");

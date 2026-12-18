@@ -2,11 +2,11 @@
 //! eframe glue: wraps shared [`UiState`] in the eframe `App` trait. Widget code
 //! and actions live under `src/ui/` and `src/actions.rs`.
 
-use std::path::PathBuf;
 use std::time::Instant;
 
 use eframe::egui;
 
+use crate::platform::cli::{self, LaunchArg};
 use crate::platform::single_instance;
 use crate::ui::UiState;
 
@@ -30,9 +30,9 @@ impl QuacktailApp {
         self.state.enable_timing(started);
     }
 
-    /// Opens each path as a tab at startup (CLI arguments).
-    pub fn open_files(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
-        self.state.open_files(paths);
+    /// Opens command-line arguments (files, sessions, wildcard patterns).
+    pub fn open_launch_args(&mut self, args: impl IntoIterator<Item = LaunchArg>) {
+        cli::open_launch_args(&mut self.state, args);
     }
 }
 
@@ -46,7 +46,10 @@ impl eframe::App for QuacktailApp {
                 .send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             self.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             for paths in pending {
-                self.state.open_files(paths);
+                cli::open_launch_args(
+                    &mut self.state,
+                    paths.into_iter().map(cli::launch_arg_from_path),
+                );
             }
         }
         self.state.frame(ui);
@@ -54,5 +57,11 @@ impl eframe::App for QuacktailApp {
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         self.state.save(storage);
+    }
+}
+
+impl Drop for QuacktailApp {
+    fn drop(&mut self) {
+        self.state.save_on_exit();
     }
 }
