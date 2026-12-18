@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use eframe::egui;
-use quacktail_rs::app;
+use quacktail::app;
 
 /// RGBA window icon decoded from the bundled 256×256 PNG at compile time.
 fn window_icon() -> egui::IconData {
@@ -21,10 +21,10 @@ fn main() -> eframe::Result {
     let started = Instant::now();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_title("QuackTail (Rust prototype)")
+            .with_title("QuackTail")
             .with_inner_size([1650.0, 962.0])
             .with_min_inner_size([800.0, 500.0])
-            .with_app_id("quacktail-rs")
+            .with_app_id("QuackTail")
             .with_icon(window_icon())
             .with_drag_and_drop(true),
         ..Default::default()
@@ -32,7 +32,7 @@ fn main() -> eframe::Result {
     // Any positional arguments are opened as tabs at startup.
     let paths: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
     eframe::run_native(
-        "QuackTail (Rust prototype)",
+        "QuackTail",
         options,
         Box::new(move |cc| {
             let mut app = app::QuacktailApp::new(cc);

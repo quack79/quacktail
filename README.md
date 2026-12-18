@@ -1,4 +1,4 @@
-# QuackTail (Rust prototype)
+# QuackTail
 
 A small Rust + egui/eframe prototype of QuackTail, the Windows log-tail viewer
 (C#/WinForms), built to find out whether a Rust rewrite would feel better with
@@ -10,7 +10,7 @@ This repository is standalone and unrelated to the main QuackTail source tree.
 
 ```sh
 cargo build --release
-./target/release/quacktail-rs logs/big-1gb.log          # any number of files open as tabs
+./target/release/QuackTail logs/big-1gb.log          # any number of files open as tabs
 ```
 
 Generate test logs with the `genlog` binary:

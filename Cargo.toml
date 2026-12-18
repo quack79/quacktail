@@ -1,11 +1,17 @@
 [package]
-name = "quacktail-rs"
-version = "0.1.0"
+name = "quacktail"
+version = "1.0.0"
 edition = "2021"
 rust-version = "1.95"
-description = "QuackTail prototype: log tail viewer in Rust + egui"
+description = "Windows Tail Utility to Monitor Trace Log Files"
+license = "GPL-3.0-only"
+repository = "https://github.com/quack79/quacktail-rs"
 publish = false
 build = "build.rs"
+
+[[bin]]
+name = "QuackTail"
+path = "src/main.rs"
 
 [dependencies]
 eframe = { version = "0.36", default-features = false, features = [
