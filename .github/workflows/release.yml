@@ -1,10 +1,14 @@
 # Tag release: on a v* tag pushed to quack79/quacktail, validate the tag
-# against Cargo.toml, build the portable Windows x64 zip plus SHA256SUMS.txt
-# via scripts/package.ps1, upload both as artifacts, and create a DRAFT
-# GitHub Release with both files attached (publishing stays manual).
+# against Cargo.toml, build the portable Windows x64 zip and the macOS
+# universal zip (each with its own SHA256SUMS.txt) via scripts/package.ps1
+# and scripts/package-macos.sh, upload them as artifacts, combine the
+# checksums, and create ONE DRAFT GitHub Release with the Windows zip, the
+# macOS zip and the combined SHA256SUMS.txt attached (publishing stays
+# manual).
 #
 # workflow_dispatch is the documented dry run: it validates the tag input,
-# builds, packages and uploads the artifacts, but never creates a release.
+# builds, packages, combines checksums and uploads the artifacts, but never
+# creates a release.
 name: Release
 
 on:
@@ -26,11 +30,12 @@ env:
   RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
 
 jobs:
-  package:
+  package-windows:
     name: Package portable zip (windows-latest)
     runs-on: windows-latest
-    permissions:
-      contents: write # draft release via GITHUB_TOKEN
+    outputs:
+      version: ${{ steps.package.outputs.version }}
+      zip_name: ${{ steps.package.outputs.zip_name }}
     steps:
       - name: Check out code
         uses: actions/checkout@v4
@@ -55,16 +60,88 @@ jobs:
             dist/SHA256SUMS.txt
           if-no-files-found: error
 
-      - name: Draft GitHub Release
+  package-macos:
+    name: Package universal zip (macos-latest)
+    runs-on: macos-latest
+    outputs:
+      version: ${{ steps.package.outputs.version }}
+      zip_name: ${{ steps.package.outputs.zip_name }}
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Validate tag and package universal zip
+        id: package
+        run: ./scripts/package-macos.sh --tag "$RELEASE_TAG"
+
+      - name: Upload package artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: quacktail-${{ steps.package.outputs.version }}-macos-universal
+          path: |
+            dist/${{ steps.package.outputs.zip_name }}
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+  release:
+    name: Draft GitHub Release
+    needs: [package-windows, package-macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # draft release via GITHUB_TOKEN
+    steps:
+      - name: Download Windows package artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: quacktail-${{ needs.package-windows.outputs.version }}-win-x64
+          path: win
+
+      - name: Download macOS package artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: quacktail-${{ needs.package-macos.outputs.version }}-macos-universal
+          path: mac
+
+      - name: Combine checksums and stage release assets
+        run: |
+          set -euo pipefail
+          mkdir -p staging
+          cp "win/${{ needs.package-windows.outputs.zip_name }}" "staging/"
+          cp "mac/${{ needs.package-macos.outputs.zip_name }}" "staging/"
+          {
+            tr -d '\r' < win/SHA256SUMS.txt | sed '/^[[:space:]]*$/d'
+            tr -d '\r' < mac/SHA256SUMS.txt | sed '/^[[:space:]]*$/d'
+          } > staging/SHA256SUMS.txt
+          test "$(wc -l < staging/SHA256SUMS.txt)" -eq 2
+          (cd staging && sha256sum -c SHA256SUMS.txt)
+
+      - name: Upload combined checksums artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: quacktail-${{ needs.package-windows.outputs.version }}-checksums
+          path: staging/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Create draft GitHub Release
         if: github.event_name == 'push' && github.repository == 'quack79/quacktail'
-        shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          $version = "${{ steps.package.outputs.version }}"
-          gh release create "$env:RELEASE_TAG" `
-            "dist/QuackTail-$version-win-x64.zip" `
-            "dist/SHA256SUMS.txt" `
-            --draft `
-            --title "QuackTail $version" `
+          set -euo pipefail
+          version="${{ needs.package-windows.outputs.version }}"
+          gh release create "$RELEASE_TAG" \
+            "staging/${{ needs.package-windows.outputs.zip_name }}" \
+            "staging/${{ needs.package-macos.outputs.zip_name }}" \
+            "staging/SHA256SUMS.txt" \
+            --draft \
+            --title "QuackTail $version" \
             --generate-notes

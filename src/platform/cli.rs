@@ -114,7 +114,7 @@ pub fn open_launch_args(state: &mut UiState, args: impl IntoIterator<Item = Laun
 /// Multi-line `--help` text (version included).
 pub fn help_text() -> String {
     format!(
-        "QuackTail {version} - Windows Tail Utility to Monitor Trace Log Files\n\
+        "QuackTail {version} - Tail Utility to Monitor Trace Log Files\n\
          \n\
          Usage: QuackTail [OPTIONS] [FILES|SESSIONS]...\n\
          \n\

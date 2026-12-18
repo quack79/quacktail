@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Open Wildcard Monitor dialog (File > Open Wildcard Monitor..., Ctrl+Shift+O).
+//! Open Wildcard Monitor dialog (File > Open Wildcard Monitor...).
 //!
 //! The dialog collects one wildcard path (directory + file name pattern with
 //! `*`/`?`) with a Browse button, then opens it as a tab. `LogFile` resolves the

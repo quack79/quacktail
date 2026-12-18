@@ -6,6 +6,7 @@ use std::path::Path;
 use eframe::egui::{self, Ui};
 
 use crate::actions::{Action, ActionId, ActionRegistry, Menu, MenuPlacement};
+use crate::ui::context_menu::shortcut_label;
 use crate::ui::UiState;
 
 pub(crate) const QUIT: ActionId = ActionId("file.quit");
@@ -61,8 +62,11 @@ pub(crate) fn menu_bar_ui(ui: &mut Ui, state: &UiState) -> Option<MenuChoice> {
                         let clicked = if let Some(checked) = placement.checked {
                             ui.selectable_label(checked(state), action.label).clicked()
                         } else {
-                            ui.add_enabled((action.enabled)(state), egui::Button::new(action.label))
-                                .clicked()
+                            let mut button = egui::Button::new(action.label);
+                            if let Some(shortcut) = action.shortcut {
+                                button = button.shortcut_text(shortcut_label(shortcut));
+                            }
+                            ui.add_enabled((action.enabled)(state), button).clicked()
                         };
                         if clicked {
                             chosen = Some(MenuChoice::Action(action.id));

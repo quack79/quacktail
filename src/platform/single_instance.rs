@@ -3,7 +3,10 @@
 //! to the running window and exits. Windows uses an authenticated named pipe
 //! whose namespace and DACL derive from the current token's user SID and
 //! logon session; Unix uses a local socket in `$XDG_RUNTIME_DIR` (or the temp
-//! directory).
+//! directory). On macOS the socket lives in
+//! `~/Library/Application Support/QuackTail` with a socket tag derived from
+//! `HOME`, so Finder (`open`) and terminal launches find the same endpoint
+//! even when `XDG_RUNTIME_DIR`, `TMPDIR`, `USER` or `USERNAME` differ.
 //!
 //! Primary detection uses an atomically created per-user lock directory so a
 //! launch race picks exactly one server; a stale lock from a crashed process
@@ -103,6 +106,7 @@ pub fn take_pending() -> Vec<Vec<PathBuf>> {
 pub fn acquire(paths: &[PathBuf]) -> io::Result<Instance> {
     let tag = namespace_tag()?;
     let lock_dir = lock_dir_path(&tag);
+    ensure_parent_dir(&lock_dir)?;
     match acquire_lock(&lock_dir) {
         Ok(()) => bind_primary(tag, lock_dir),
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
@@ -241,37 +245,95 @@ fn acquire_lock(lock_dir: &Path) -> io::Result<()> {
     fs::create_dir(lock_dir)
 }
 
+fn ensure_parent_dir(path: &Path) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn macos_home() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|home| !home.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Per-user socket directory on macOS, matching the settings location so
+/// Finder and terminal launches agree regardless of `XDG_RUNTIME_DIR`/`TMPDIR`.
+#[cfg(any(target_os = "macos", test))]
+fn macos_socket_dir(home: &Path) -> PathBuf {
+    home.join("Library")
+        .join("Application Support")
+        .join(crate::settings::paths::APP_DIR_NAME)
+}
+
+/// Short, stable per-user namespace tag for macOS derived from the home
+/// directory path so Finder and terminal launches agree even when
+/// `USER`/`USERNAME` differ. The hash also keeps the socket path comfortably
+/// below the 104-byte `sun_path` limit.
+#[cfg(any(target_os = "macos", test))]
+fn macos_user_tag(home: Option<&Path>) -> String {
+    let Some(home) = home else {
+        return "mac".to_owned();
+    };
+    let text = home.to_string_lossy();
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in text.trim_end_matches('/').as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{:08x}", (hash ^ (hash >> 32)) as u32)
+}
+
 fn base_dir() -> PathBuf {
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        macos_home()
+            .map(|home| macos_socket_dir(&home))
+            .unwrap_or_else(std::env::temp_dir)
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         if let Some(dir) = std::env::var_os("XDG_RUNTIME_DIR") {
             if !dir.is_empty() {
                 return PathBuf::from(dir);
             }
         }
+        std::env::temp_dir()
     }
-    std::env::temp_dir()
+    #[cfg(windows)]
+    {
+        std::env::temp_dir()
+    }
 }
 
 #[cfg(not(windows))]
 fn user_tag() -> String {
-    let raw = std::env::var("USERNAME")
-        .or_else(|_| std::env::var("USER"))
-        .unwrap_or_else(|_| "user".to_owned());
-    let sanitized: String = raw
-        .chars()
-        .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '-' || *ch == '_')
-        .collect();
-    if sanitized.is_empty() {
-        "user".to_owned()
-    } else {
-        sanitized
+    #[cfg(target_os = "macos")]
+    {
+        macos_user_tag(macos_home().as_deref())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let raw = std::env::var("USERNAME")
+            .or_else(|_| std::env::var("USER"))
+            .unwrap_or_else(|_| "user".to_owned());
+        let sanitized: String = raw
+            .chars()
+            .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '-' || *ch == '_')
+            .collect();
+        if sanitized.is_empty() {
+            "user".to_owned()
+        } else {
+            sanitized
+        }
     }
 }
 
 /// Namespace identifier for the lock directory and IPC endpoint. On Windows it
-/// is derived from the current token's user SID and logon session; elsewhere
-/// from the environment user name.
+/// is derived from the current token's user SID and logon session; on macOS
+/// from the home directory path; elsewhere from the environment user name.
 fn namespace_tag() -> io::Result<String> {
     #[cfg(windows)]
     {
@@ -469,7 +531,9 @@ fn bind_listener(tag: &str) -> io::Result<Listener> {
     {
         // We hold the single-instance lock: any socket file at this name is a
         // leftover from a crashed process.
-        let _ = fs::remove_file(socket_path(tag));
+        let socket = socket_path(tag);
+        ensure_parent_dir(&socket)?;
+        let _ = fs::remove_file(&socket);
         let listener = ListenerOptions::new()
             .name(socket_name_with_tag(tag)?)
             .create_sync()?;
@@ -1432,5 +1496,27 @@ mod tests {
         drop(guard);
         acquire_lock(&dir).expect("reacquire after drop");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn macos_socket_dir_and_tag_are_stable_short_and_home_scoped() {
+        let alice = Path::new("/Users/alice");
+        let dir = macos_socket_dir(alice);
+        assert_eq!(
+            dir,
+            PathBuf::from("/Users/alice/Library/Application Support/QuackTail")
+        );
+        let tag = macos_user_tag(Some(alice));
+        assert_eq!(tag, macos_user_tag(Some(alice)));
+        assert_eq!(tag, macos_user_tag(Some(Path::new("/Users/alice/"))));
+        assert_ne!(tag, macos_user_tag(Some(Path::new("/Users/bob"))));
+        assert_eq!(macos_user_tag(None), "mac");
+        assert!(tag.chars().all(|ch| ch.is_ascii_alphanumeric()));
+        let socket = dir.join(format!("quacktail-single-instance-{tag}.sock"));
+        assert!(
+            socket.to_string_lossy().len() < 104,
+            "socket path exceeds macOS sun_path limit: {}",
+            socket.display()
+        );
     }
 }

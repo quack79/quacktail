@@ -1,13 +1,22 @@
-# QuackTail Windows QA Checklist
+# QuackTail Windows and macOS QA Checklist
 
-**Not yet run for v1.0.0 (skipped by owner decision 2026-12-18); CI covers unit tests and Windows build.**
+**Not yet run for v1.0.0 (owner decision 2026-12-18). Windows QA was skipped by
+owner decision, and the macOS manual runtime checklist has not been run either.
+CI covers fmt/clippy/unit tests on Linux, Windows, and macOS and builds both
+release zips, but it does not replace these hands-on checks.** For macOS,
+x86_64/Intel Macs, macOS 11, and Gatekeeper behavior of browser-downloaded
+quarantined copies remain untested.
 
 Manual runtime checks for the Windows 10/11 portable build
-(`QuackTail-<version>-win-x64.zip`, `QuackTail.exe`). Run the whole list on
-both Windows 10 and Windows 11, and record the OS build, date, and result for
-each item. File blockers as beads and link them here.
+(`QuackTail-<version>-win-x64.zip`, `QuackTail.exe`) and the macOS universal
+build (`QuackTail-<version>-macos-universal.zip`, `QuackTail.app`, minimum
+macOS 11). Run the Windows sections on both Windows 10 and Windows 11, and the
+macOS section on macOS 11+ (Apple silicon and, when available, Intel); record
+the OS build, date, and result for each item. File blockers as beads and link
+them here.
 
-Test logs can be generated with the `genlog` helper:
+Test logs can be generated with the `genlog` helper (the same commands work on
+macOS with forward-slash paths):
 
 ```powershell
 cargo run --release --bin genlog -- gen logs\big-1gb.log --lines 10000000   # ~1.06 GB
@@ -216,9 +225,247 @@ checks.
 | About | Help > About QuackTail | Shows QuackTail, version 1.0.0, copyright, GPL-3.0 link (no SnakeTail text in About) |
 | Window state / Always on top | Resize/move/maximize, toggle File > Always on top, restart | Window geometry restored and clamped to a monitor; Always on top restored |
 
+## macOS manual checks (macOS 11+)
+
+Manual runtime checks for the macOS universal build
+(`QuackTail-<version>-macos-universal.zip`, `QuackTail.app`). Use a local
+extracted copy and a separate test folder for portable/non-portable checks.
+Record the Mac model, architecture, macOS build, date, and result for each
+item.
+
+### M1. Zip extraction and bundle layout
+
+1. List the zip contents (`unzip -l QuackTail-<version>-macos-universal.zip`)
+   and extract with Finder Archive Utility or `ditto -x -k <zip> <folder>`.
+2. Inspect the extracted folder and `QuackTail.app/Contents/`.
+3. Check the bundle keys with
+   `/usr/libexec/PlistBuddy -c "Print" QuackTail.app/Contents/Info.plist`.
+
+Expected: `QuackTail.app` is at the zip root with `LICENSE`, `README.md`, and
+`THIRD-PARTY-LICENSES.html` beside it (no wrapper folder around the app);
+`Contents/MacOS/QuackTail`, `Contents/Info.plist`, and
+`Contents/Resources/QuackTail.icns` exist; Info.plist shows `CFBundleName`
+`QuackTail`, `CFBundleIdentifier` `io.github.quack79.quacktail`,
+`CFBundleShortVersionString`/`CFBundleVersion` `1.0.0`,
+`NSHighResolutionCapable` true, and icon `QuackTail.icns`.
+
+### M2. Ad-hoc signature and notarization status
+
+1. Run:
+   ```sh
+   codesign -dv --verbose=4 QuackTail.app
+   codesign --verify --deep --strict --verbose=2 QuackTail.app
+   spctl -a -vv QuackTail.app
+   xcrun stapler validate QuackTail.app
+   ```
+2. Confirm the app is ad-hoc signed only and not notarized/no Developer ID
+   before testing first launch.
+
+Expected: `codesign -dv` reports an ad-hoc signature (no Developer ID
+authority/team), `codesign --verify --deep --strict` succeeds, `spctl` rejects
+the app (expected: not notarized/no Developer ID), and `stapler validate`
+reports no notarization ticket.
+
+### M3. Universal architecture and minimum macOS 11
+
+1. Run `lipo -archs QuackTail.app/Contents/MacOS/QuackTail`.
+2. Thin each slice and inspect its build version:
+   ```sh
+   lipo -thin arm64 QuackTail.app/Contents/MacOS/QuackTail -output /tmp/qt-arm64
+   lipo -thin x86_64 QuackTail.app/Contents/MacOS/QuackTail -output /tmp/qt-x86_64
+   otool -l /tmp/qt-arm64 | grep -A4 LC_BUILD_VERSION
+   otool -l /tmp/qt-x86_64 | grep -A4 LC_BUILD_VERSION
+   ```
+
+Expected: architectures include both `arm64` and `x86_64`; both slices report
+`minos 11.0` (minimum macOS 11).
+
+### M4. First launch of an unsigned/downloaded copy
+
+1. Test a quarantined copy (download via a browser, or apply a quarantine
+   attribute to a copy of the extracted app) on first launch.
+2. Try double-clicking `QuackTail.app` first and note the system dialog/text.
+3. Right-click `QuackTail.app` > **Open** > **Open** (or, on macOS 15+ / if
+   right-click Open is unavailable, **System Settings > Privacy & Security >
+   Open Anyway**).
+4. Quit and reopen the app normally.
+
+Expected: the first launch is blocked/warned because the app is ad-hoc signed
+and not notarized; right-click Open or Privacy & Security > Open Anyway allows
+it to launch; subsequent launches open normally without the prompt. Record
+exact Gatekeeper wording and whether either flow fails on this macOS version.
+
+### M5. Cmd shortcuts and Mac labels
+
+1. Check menu items, tab/context menus, and tooltips: File, Edit, View, Window,
+   and Help menus, tab context menu, and toolbar buttons.
+2. Exercise the primary shortcuts, including Cmd+O (Open), Cmd+Shift+O (Open
+   Wildcard Monitor), Cmd+F (Find), Cmd+G (Go to line), Cmd+C (Copy), Cmd+A
+   (Select all), Cmd+F2 (toggle bookmark), Cmd+L (Clear), Cmd+R (Reopen),
+   Cmd+F4 (Close tab), and Cmd+T (theme).
+3. Confirm no Windows/Linux `Ctrl+...` labels are shown in the macOS UI.
+
+Expected: labels show `Cmd` (e.g. Cmd+O, Cmd+F, Cmd+C, Cmd+Shift+O, Cmd+F2) and
+bindings use Cmd where Windows/Linux use Ctrl; every shortcut triggers its
+corresponding action; context menus and tooltips match the menu labels.
+
+### M6. Open files via `open -a` and command line
+
+1. Launch with `open -a /path/to/QuackTail.app --args /path/to/small.log`
+   (quote paths with spaces).
+2. Launch the binary directly with
+   `/path/to/QuackTail.app/Contents/MacOS/QuackTail /path/to/small.log` and
+   test multiple files and a wildcard pattern.
+3. Run `/path/to/QuackTail.app/Contents/MacOS/QuackTail --version` and `--help`
+   from Terminal.
+4. Double-click `QuackTail.app` in Finder with no arguments.
+
+Expected: each supplied log/file opens in its own tab and the window comes to
+the front; `--help` and `--version` print to the terminal and exit with status
+0; a Finder launch opens the normal window and restores the last session/window
+state.
+
+### M7. Single instance from Finder/open and Terminal
+
+1. Launch QuackTail from Finder or `open`; then, from Terminal, run
+   `open -a /path/to/QuackTail.app --args /path/to/small.log` and also
+   `/path/to/QuackTail.app/Contents/MacOS/QuackTail logs/other.log` from a
+   different working directory (use a relative path).
+2. Repeat in the reverse order: start from Terminal, then forward with `open`.
+3. Pass a `.qtsession` file and a wildcard pattern from the second launch.
+4. Check running processes with `pgrep -fl QuackTail` and inspect
+   `~/Library/Application Support/QuackTail/` for the Unix domain socket while
+   running.
+
+Expected: only one QuackTail process/window remains; the second launch exits
+quickly and forwards its arguments over the Unix domain socket in the app's
+state directory even when started via Finder/`open`; files/sessions/wildcards
+open as tabs in the running window (or activate the existing tab), the window
+is restored and focused, and relative paths resolve against the second
+process's working directory.
+
+### M8. Settings and logs in Application Support
+
+1. With no portable marker, launch, change settings (theme, window state,
+   reopen last session), and quit.
+2. Inspect `~/Library/Application Support/QuackTail/`.
+3. Restart and confirm settings are restored.
+4. Optionally corrupt `quacktail.json` and restart.
+
+Expected: `~/Library/Application Support/QuackTail/quacktail.json` is created
+and updated, `~/Library/Application Support/QuackTail/logs/` holds the app logs,
+settings restore on restart, and corrupt settings are moved aside to
+`quacktail.json.bad` without blocking startup.
+
+### M9. Portable mode beside app vs inside Contents/MacOS
+
+1. Extract a fresh copy to a new folder and launch it; change a setting and
+   confirm settings go to `~/Library/Application Support/QuackTail/` (the zip
+   has no `portable` marker).
+2. Quit, create an empty file named `portable` beside `QuackTail.app` (in the
+   folder containing the app), launch, change a setting, and save a session.
+3. Move the whole folder elsewhere and launch again.
+4. Remove `portable`; instead place `quacktail.json` beside `QuackTail.app` and
+   relaunch.
+5. Using a copy of the app, place an empty `portable` file inside
+   `QuackTail.app/Contents/MacOS/` (this modifies the bundle; use a throwaway
+   copy) with no marker beside the app, and launch.
+
+Expected: with the marker beside the app, `quacktail.json`, sessions, and
+`logs/` live in that folder and not in Application Support; the folder is
+self-contained when moved or deleted; a `quacktail.json` beside the app enables
+portable mode too; a `portable` file inside `QuackTail.app/Contents/MacOS/` (or
+anywhere inside the bundle) is ignored and settings stay in Application
+Support.
+
+### M10. Drag and drop
+
+1. Drag one log file from Finder onto the QuackTail window.
+2. Drag several files at once, including a `.gz` and a `.qtsession` file.
+3. Drop files while another tab is open and following.
+
+Expected: each file opens in a new tab (sessions restore their views); existing
+tabs stay open; `.gz` opens as a snapshot; the window accepts the drop without
+errors.
+
+### M11. Open Containing Folder reveals in Finder
+
+1. Open a log from a known folder.
+2. Right-click the tab (or use the tab context menu) and choose **Open
+   Containing Folder**.
+3. Also use Copy Path and confirm the copied path is correct.
+
+Expected: Finder opens (via `open -R`) showing the log's folder with the log
+file revealed/selected; Copy Path copies the absolute path; errors, if the file
+was moved, are shown as a readable status message.
+
+### M12. About, version, and icon in Finder/Dock
+
+1. Select `QuackTail.app` in Finder and press Cmd+I (Get Info); check the name,
+   icon, and version.
+2. Launch the app and check the Dock, Cmd+Tab switcher, and window icon.
+3. Open Help > About QuackTail.
+
+Expected: Finder Get Info shows QuackTail, version 1.0.0, and the QuackTail
+icon; the same icon appears in the Dock and window; About shows QuackTail,
+version 1.0.0, copyright, and the GPL-3.0 link (no SnakeTail text in About).
+
+### M13. Check for Updates
+
+1. With network access, use Help > Check for Updates….
+2. Repeat offline (disable Wi-Fi/Ethernet) and check the response time.
+3. If an update is offered, click the button that opens the releases page.
+
+Expected: the check runs in the background without freezing the window and
+returns within 15 s offline; the dialog shows checking, then "up to date", an
+update with a link to `https://github.com/quack79/quacktail/releases` opening in
+the default browser, or a readable network/parse error; repeated clicks do not
+spawn duplicate checks.
+
+### M14. App log and crash log
+
+1. After startup and some activity, inspect
+   `~/Library/Application Support/QuackTail/logs/YYYY-MM-DD.log`.
+2. If a test build can be forced to crash, trigger a crash and restart the app;
+   also check a portable-mode copy writes logs in its marker folder.
+3. Inspect log rotation/pruning after old log dates exist.
+
+Expected: a daily app log is written in `logs/` (or in the portable folder when
+the marker is used); a crash writes a crash log and shows the crash dialog; old
+logs rotate and are pruned.
+
+### M15. Window state and Always on top
+
+1. Resize, move, and maximize the window; toggle File > Always on top; quit and
+   restart.
+2. Disconnect or rearrange an external display so the previous position is
+   off-screen, then relaunch.
+
+Expected: window geometry and Always on top are restored after restart;
+restored geometry is clamped to a visible monitor; Always on top stays above
+other windows while enabled and releases when disabled.
+
+### M16. Core viewer features (macOS regression pass)
+
+| Check | Steps | Expected |
+| --- | --- | --- |
+| Open 1 GB log | File > Open… / Cmd+O, open `big-1gb.log` | Tail preview appears immediately; status bar shows indexing progress then 10,000,000 lines; UI stays responsive; memory stays far below file size |
+| Follow | With Follow on, run `genlog append ... --rate 1000 --duration 60`; scroll up then back to bottom | View stays pinned to newest line, line count increases, CPU stays low; scrolling up pauses follow and returning to bottom resumes |
+| Rotation/truncation | Rename + recreate, shorten, and rewrite in place while following | Tab reloads to new content/line count within ~1 s; missing file shows status error and recovers when it returns |
+| Find / Go to line | Cmd+F find miss and hit, F3/Shift+F3, Cmd+G `5000000` in the 1 GB log | Background search with progress, Esc cancels, inline "Not found"; jump lands on line 5,000,000 |
+| Highlighting | View > Highlighting… add rules/colors; Alt+Down / Alt+Up | Matches render and navigate; hit counter updates; invalid regex blocks save |
+| Selection / copy | Click, Shift+click, Shift+arrows, Cmd+A, Cmd+C, double-click word | Selection copies; double-click copies the word; huge-selection cap warns |
+| Encoding / gzip | Open `.gz`; change encoding in status bar | `.gz` shows decompressed lines with gzip flag and reloads when archive changes; encoding override reloads tab |
+| Sessions / wildcard monitor | Save/Open Session; File > Open Wildcard Monitor… (Cmd+Shift+O) with `*`/`?` | Sessions restore tabs, options, and layout; wildcard tab shows pattern → current file and switches to newer matches |
+| Theme | View > Light / Dark / Follow system; change macOS appearance; restart | UI switches immediately; Follow system tracks while running; choice persists |
+| Quick filter | Enter keyword in quick keyword bar, tick Filter/Invert, follow appends | Matching/non-matching lines only shown as configured; progress is non-blocking; appended lines are tested |
+
 ## Sign-off
 
 | OS | Version / build | Date | Tester | Result / bead links |
 | --- | --- | --- | --- | --- |
 | Windows 10 | | | | |
 | Windows 11 | | | | |
+| macOS (Apple silicon) | | | | |
+| macOS 11 | | | | |
+| macOS (Intel, if available) | | | | |

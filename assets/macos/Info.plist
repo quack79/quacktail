@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key>
+    <string>en</string>
+    <key>CFBundleDisplayName</key>
+    <string>QuackTail</string>
+    <key>CFBundleExecutable</key>
+    <string>QuackTail</string>
+    <key>CFBundleIconFile</key>
+    <string>QuackTail.icns</string>
+    <key>CFBundleIdentifier</key>
+    <string>io.github.quack79.quacktail</string>
+    <key>CFBundleInfoDictionaryVersion</key>
+    <string>6.0</string>
+    <key>CFBundleName</key>
+    <string>QuackTail</string>
+    <key>CFBundlePackageType</key>
+    <string>APPL</string>
+    <key>CFBundleShortVersionString</key>
+    <string>__VERSION__</string>
+    <key>CFBundleVersion</key>
+    <string>__VERSION__</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>11.0</string>
+    <key>NSHighResolutionCapable</key>
+    <true/>
+    <key>NSHumanReadableCopyright</key>
+    <string>Copyright (c) 2015-2026 Rolf Kristensen (SnakeTail) - http://snakenest.com/snaketail/
+QuackTail Copyright (c) 2026 quack79 - https://github.com/quack79/quacktail</string>
+</dict>
+</plist>

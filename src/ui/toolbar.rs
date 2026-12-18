@@ -6,6 +6,7 @@ use eframe::egui::{self, Ui};
 
 use crate::actions::ActionRegistry;
 use crate::config::ThemeMode;
+use crate::ui::context_menu::action_hover_text;
 use crate::ui::{find, tabs, theme, view, UiState};
 
 /// Toolbar-only actions (future lane work) register here.
@@ -22,6 +23,9 @@ pub(crate) fn toolbar_ui(ui: &mut Ui, state: &mut UiState) {
     let mut goto_open = false;
     let mut rules = false;
     let mut toggle_theme = false;
+    let find_hint = action_hover_text(state, find::OPEN_FIND, "Find in log");
+    let goto_hint = action_hover_text(state, find::OPEN_GOTO, "Go to line");
+    let theme_hint = action_hover_text(state, theme::TOGGLE_THEME, "Toggle dark/light theme");
 
     ui.horizontal(|ui| {
         if ui
@@ -50,7 +54,7 @@ pub(crate) fn toolbar_ui(ui: &mut Ui, state: &mut UiState) {
                 state.action_enabled(find::OPEN_FIND),
                 egui::Button::new("Find..."),
             )
-            .on_hover_text("Find in log (Ctrl+F)")
+            .on_hover_text(find_hint)
             .clicked()
         {
             find_open = true;
@@ -60,7 +64,7 @@ pub(crate) fn toolbar_ui(ui: &mut Ui, state: &mut UiState) {
                 state.action_enabled(find::OPEN_GOTO),
                 egui::Button::new("Go to line..."),
             )
-            .on_hover_text("Go to line (Ctrl+G)")
+            .on_hover_text(goto_hint)
             .clicked()
         {
             goto_open = true;
@@ -79,11 +83,7 @@ pub(crate) fn toolbar_ui(ui: &mut Ui, state: &mut UiState) {
             ThemeMode::Light => "Theme: Light",
             ThemeMode::System => "Theme: Follow system",
         };
-        if ui
-            .button(theme_text)
-            .on_hover_text("Toggle dark/light theme (Ctrl+T)")
-            .clicked()
-        {
+        if ui.button(theme_text).on_hover_text(theme_hint).clicked() {
             toggle_theme = true;
         }
     });

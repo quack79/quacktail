@@ -19,6 +19,7 @@ use crate::actions::{Action, ActionId, ActionRegistry, Menu, MenuPlacement, Shor
 use crate::bookmarks::{BookmarkStyle, Bookmarks};
 use crate::highlight::{self, Highlighter, LineStyle};
 use crate::selection::{self, Selection};
+use crate::ui::context_menu::{action_shortcut_label, shortcut_label};
 use crate::ui::quickbar;
 use crate::ui::tabs::{self, Tab};
 use crate::ui::{format_thousands, UiState};
@@ -986,8 +987,15 @@ impl ViewGeometry {
 
 pub(crate) fn central_ui(ui: &mut Ui, state: &mut UiState) {
     if state.tabs.is_empty() {
+        let open_shortcut = action_shortcut_label(state, tabs::OPEN_FILE)
+            .unwrap_or_else(|| shortcut_label(Shortcut::new(Modifiers::COMMAND, Key::O)));
         ui.centered_and_justified(|ui| {
-            ui.label(RichText::new("File > Open... (Ctrl+O) to open a log file").size(16.0));
+            ui.label(
+                RichText::new(format!(
+                    "File > Open... ({open_shortcut}) to open a log file"
+                ))
+                .size(16.0),
+            );
         });
         return;
     }

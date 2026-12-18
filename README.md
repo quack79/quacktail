@@ -3,12 +3,13 @@
 [![CI](https://github.com/quack79/quacktail/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/quack79/quacktail/actions/workflows/ci.yml)
 
 QuackTail v1.0 is a full rewrite in Rust + egui/eframe of QuackTail, the
-Windows log-tail viewer. It replaces the C#/WinForms QuackTail 3.x line and is
+desktop log-tail viewer. It replaces the C#/WinForms QuackTail 3.x line and is
 designed for huge log files: fast to open, smooth to follow and scroll, light on
 memory. See [CHANGELOG.md](CHANGELOG.md) for the v1.0.0 release notes.
 
-The v1.0 portable zip is Windows x64 only; there is no installer. Settings
-start fresh (`quacktail.json`) and C# 3.x settings/sessions are not imported.
+QuackTail v1.0 ships as portable zips for Windows x64 and macOS universal
+(aarch64 + x86_64, minimum macOS 11); there is no installer. Settings start
+fresh (`quacktail.json`) and C# 3.x settings/sessions are not imported.
 
 ## Run
 
@@ -31,43 +32,90 @@ first frame, open time, indexing completion, and per-frame UI work.
 
 ### Downloads and portable zip
 
-Release builds are published as `QuackTail-<version>-win-x64.zip` on the
-[Releases page](https://github.com/quack79/quacktail/releases) with a matching
-`SHA256SUMS.txt`. Extract it to any folder and run `QuackTail.exe`; no
-installer is involved. The portable zip is Windows x64 only.
+Release builds are published on the
+[Releases page](https://github.com/quack79/quacktail/releases) as two zips
+plus one combined `SHA256SUMS.txt`:
+
+- `QuackTail-<version>-win-x64.zip` — Windows x64; flat archive with
+  `QuackTail.exe`, `LICENSE`, `README.md`, `THIRD-PARTY-LICENSES.html`. Extract
+  it to any folder and run `QuackTail.exe`; no installer is involved.
+- `QuackTail-<version>-macos-universal.zip` — macOS universal (aarch64 +
+  x86_64, minimum macOS 11); contains `QuackTail.app` at the zip root with
+  `LICENSE`, `README.md`, `THIRD-PARTY-LICENSES.html` beside it. Extract it and
+  open `QuackTail.app`; no installer is involved.
+
+`SHA256SUMS.txt` is a single combined file in the release containing the
+lowercase SHA-256 line for each zip.
+
+#### Windows packaging
 
 `scripts/package.ps1` builds the Windows x64 release and packages it as
 `dist/QuackTail-<version>-win-x64.zip` (flat archive: `QuackTail.exe`,
-`LICENSE`, `README.md`, `THIRD-PARTY-LICENSES.html`; nothing for other
-platforms) plus `dist/SHA256SUMS.txt` with the zip's lowercase SHA-256.
-Extract the zip to any folder and run `QuackTail.exe`; no installer is
-involved. `-Tag v<version>` also checks the tag matches `Cargo.toml` (the
-release workflow does this), and `-Exe <path>` packages an existing executable
-without calling cargo.
+`LICENSE`, `README.md`, `THIRD-PARTY-LICENSES.html`) plus
+`dist/SHA256SUMS.txt` with the zip's lowercase SHA-256. `-Tag v<version>` also
+checks the tag matches `Cargo.toml` (the release workflow does this), and
+`-Exe <path>` packages an existing executable without calling cargo.
 
 ```sh
 pwsh scripts/package.ps1 -Tag v1.0.0
 ```
 
+#### macOS packaging
+
+`scripts/package-macos.sh` builds both Rust targets with `--release --locked`,
+lipo-joins them into a universal binary, assembles and ad-hoc signs
+`dist/QuackTail-<version>-macos-universal/QuackTail.app`, and zips it with
+`ditto -c -k --keepParent` to `dist/QuackTail-<version>-macos-universal.zip`
+(`QuackTail.app` at the zip root plus `LICENSE`, `README.md`,
+`THIRD-PARTY-LICENSES.html` beside it). It appends the zip's lowercase SHA-256
+line to `dist/SHA256SUMS.txt` and verifies the zip contents. `--tag v<version>`
+fails unless the tag matches `Cargo.toml` (mirroring `scripts/package.ps1`).
+
+```sh
+scripts/package-macos.sh --tag v1.0.0
+```
+
+The macOS bundle's `Info.plist` uses `CFBundleName` QuackTail,
+`CFBundleIdentifier` `io.github.quack79.quacktail`,
+`CFBundleShortVersionString`/`CFBundleVersion` `1.0.0`, and
+`NSHighResolutionCapable`, with icon `QuackTail.icns` generated from the
+`assets/icon/` PNGs by `scripts/generate-icns.sh` and committed at
+`assets/macos/QuackTail.icns`.
+
+#### First launch on macOS (ad-hoc signed, not notarized)
+
+The macOS app is **ad-hoc code signed only** (`codesign --force --deep -s -`);
+it is **not notarized** and has no Developer ID. On first launch of a
+downloaded copy, right-click `QuackTail.app` > **Open** (then confirm Open), or
+use **System Settings > Privacy & Security > Open Anyway** (macOS 15+, or if
+right-click Open is unavailable). After that it opens normally.
+
 ### Settings and portable mode
 
 Settings live in `%LOCALAPPDATA%\QuackTail\quacktail.json` on Windows,
-`~/Library/Application Support/QuackTail/` on macOS and
-`$XDG_CONFIG_HOME/QuackTail/` (or `~/.config/QuackTail/`) elsewhere; logs go
-in the `logs/` subfolder there (corrupt settings are moved aside to
-`quacktail.json.bad`).
+`~/Library/Application Support/QuackTail/` on macOS (with `quacktail.json` and
+`logs/` there) and `$XDG_CONFIG_HOME/QuackTail/` (or `~/.config/QuackTail/`)
+elsewhere; logs go in the `logs/` subfolder there (corrupt settings are moved
+aside to `quacktail.json.bad`).
 
 Portable mode: put an empty file named `portable` (or a `quacktail.json`)
-next to `QuackTail.exe`. Settings, sessions and logs then live in that folder
-instead of `%LOCALAPPDATA%\QuackTail`.
+next to `QuackTail.exe` on Windows, or **beside `QuackTail.app`** (in the folder
+containing the app, not inside the `.app` bundle) on macOS. Settings, sessions
+and logs then live in that folder instead of `%LOCALAPPDATA%\QuackTail` (or
+`~/Library/Application Support/QuackTail`).
 
-The portable zip does not include the `portable` marker, so an extracted copy
-keeps settings in `%LOCALAPPDATA%\QuackTail` until you create the empty
-`portable` file (or a `quacktail.json`) next to `QuackTail.exe` in the
-extracted folder. With the marker the whole folder is self-contained and can
-be moved or deleted without leaving state behind.
+The portable zips do not include the `portable` marker, so an extracted copy
+keeps settings in the platform default until you create the empty `portable`
+file (or a `quacktail.json`) next to `QuackTail.exe` (Windows) or beside
+`QuackTail.app` (macOS). With the marker the whole folder is self-contained
+and can be moved or deleted without leaving state behind.
 
 ### Keys and controls
+
+Shortcut labels use **Cmd** on macOS (e.g. `Cmd+O`, `Cmd+F`, `Cmd+C`,
+`Cmd+Shift+O`, `Cmd+F2`) and **Ctrl** on Windows/Linux; the table's `Ctrl/Cmd`
+means Cmd on macOS and Ctrl elsewhere. Menu items, context menus and tooltips
+show the platform's label.
 
 | Action | Shortcut / place |
 | --- | --- |
@@ -117,9 +165,9 @@ be moved or deleted without leaving state behind.
 - **Shell and platform** (`src/platform/`, `src/settings/`): command line
   (files, `.qtsession` sessions, wildcards, `--help`, `--version`), single
   instance forwarding paths to the running window over an authenticated local
-  named pipe, recent files and sessions, wildcard monitor, app log and crash
-  log, Check for Updates, About dialog, portable mode, window state and Always
-  on top.
+  channel (named pipe on Windows, Unix domain socket on macOS), recent files and
+  sessions, wildcard monitor, app log and crash log, Check for Updates, About
+  dialog, portable mode, window state and Always on top.
 - **Follow watcher** (`src/engine/watch.rs`): `notify` file-change notifications
   (kqueue on macOS, ReadDirectoryChangesW on Windows, inotify on Linux) with
   200 ms batch coalescing, per-row galley caching and low-frequency fallback
@@ -128,6 +176,13 @@ be moved or deleted without leaving state behind.
   the Windows GUI subsystem (no console window), embed `assets/icon/QuackTail.ico`
   plus a VERSIONINFO resource (generated in `build.rs` from `Cargo.toml`) in the
   executable and set the eframe window icon from the 256 px PNG.
+- **macOS bundle** (`assets/macos/QuackTail.icns`, `scripts/package-macos.sh`):
+  universal (aarch64 + x86_64, minimum macOS 11) `QuackTail.app` with
+  Info.plist identity `io.github.quack79.quacktail`, committed `.icns` icon,
+  ad-hoc signing performed by the packaging script, and Cmd-based shortcut
+  labels/menu items. Settings and logs live under
+  `~/Library/Application Support/QuackTail/`; portable mode uses a marker
+  beside the app.
 - **Bench tool** (`src/bin/genlog.rs`): deterministic log generator (`gen
   --lines` / `--size`, optional `--gzip`) and real-time appender (`append
   --rate --duration`).
@@ -137,7 +192,8 @@ be moved or deleted without leaving state behind.
 Plugin system, installer, settings/session import from QuackTail 3.x, event log
 viewer, tray icon, monitors/notifications, external tools, regex search in
 Find, line wrapping, detached OS windows (views stay in the main window as tabs
-or tiled panes), non-Windows builds.
+or tiled panes), ARM64 Windows, 32-bit builds, Linux builds, and macOS
+notarization/Developer ID signing.
 
 ## Design notes
 
@@ -222,10 +278,15 @@ probe using `LogFile` / `search` directly.
 
 ## Known limits
 
-- **Windows runtime was not manually QA'd for v1.0.0** (owner decision
-  2026-12-18). CI runs unit tests, clippy, fmt on Linux/Windows and builds the
-  Windows release. The manual checklist is in
-  [docs/qa-checklist.md](docs/qa-checklist.md) for a later pass.
+- **Manual runtime QA was not run for v1.0.0** (owner decision 2026-12-18):
+  Windows QA was skipped, and the macOS manual checklist in
+  [docs/qa-checklist.md](docs/qa-checklist.md) has not been run either. CI runs
+  fmt on Linux and clippy/unit tests on Linux, Windows and macOS; the release
+  workflow builds both release zips. The macOS app is ad-hoc signed only and
+  not notarized (no Developer
+  ID), so first launch of a downloaded copy needs right-click Open or Privacy &
+  Security > Open Anyway; x86_64/Intel Macs, macOS 11, and Gatekeeper behavior
+  of browser-downloaded quarantined copies remain untested.
 - Background search runs against a reader snapshot cloned when the search
   starts, so lines appended while it runs are not included until the next
   search. Cancelling stops at the next 1024-line chunk boundary (typically a
@@ -269,14 +330,17 @@ src/session.rs        .qtsession save/open/restore
 src/recent.rs         recent files and sessions
 src/engine/           LogFile index/lazy open/follow/rotation/gzip, encoding, watcher, wildcard
 src/ui/               tabs, view, toolbar, find, status, menu, dialogs, theme, layout, window
-src/platform/         CLI, single instance, update check, logging
+src/platform/         CLI, single instance (named pipe / Unix socket), update check, logging
 src/settings/         settings paths/portable mode and store
 src/bin/genlog.rs     log generator and real-time appender
-scripts/package.ps1   portable Windows x64 zip (QuackTail-<version>-win-x64.zip) + SHA256SUMS.txt
-.github/workflows/    ci.yml (fmt/clippy/test on Linux+Windows) and release.yml (tag release)
-docs/qa-checklist.md  manual Windows 10/11 QA checklist (not yet run for v1.0.0)
+scripts/package.ps1   Windows x64 zip (QuackTail-<version>-win-x64.zip) + SHA256SUMS.txt
+scripts/package-macos.sh  universal macOS zip (QuackTail-<version>-macos-universal.zip), ad-hoc signed app, SHA256SUMS.txt
+scripts/generate-icns.sh  generates assets/macos/QuackTail.icns from assets/icon PNGs
+.github/workflows/    ci.yml (fmt/clippy/test on Linux, Windows, macOS), release.yml (both zips + combined SHA256SUMS draft release)
+docs/qa-checklist.md  manual Windows and macOS QA checklist (not yet run for v1.0.0)
 build.rs              Windows icon + VERSIONINFO resource embedding (no-op elsewhere)
 assets/icon/          QuackTail.ico (16-256 px), quacktail-16..256.png
+assets/macos/         QuackTail.icns
 ```
 
 Checks: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
@@ -288,18 +352,27 @@ the same Mac in the same session.
 ## Releasing
 
 Release notes live in [CHANGELOG.md](CHANGELOG.md). The v1.0.0 notes match the
-version in `Cargo.toml`; the portable zip is Windows x64 only.
+version in `Cargo.toml`; v1.0.0 ships as portable zips for Windows (x64) and
+macOS (universal, minimum macOS 11). CI (`.github/workflows/ci.yml`) runs
+`cargo fmt --check` on Linux and clippy/tests on Linux, Windows and macOS.
 
-`.github/workflows/release.yml` builds the portable zip on `windows-latest`.
-On a `v*` tag pushed to `quack79/quacktail` it:
+`.github/workflows/release.yml` builds both zips in separate jobs, combines
+their checksums into one combined `SHA256SUMS.txt`, and creates **one draft**
+GitHub Release with both zips and `SHA256SUMS.txt` attached; publishing the
+draft is a manual step via the Releases page. On a `v*` tag pushed to
+`quack79/quacktail` it:
 
 - fails the job unless the tag is exactly `v` plus the `version` in
-  `Cargo.toml` (e.g. `v1.0.0` for `version = "1.0.0"`), and
+  `Cargo.toml` (e.g. `v1.0.0` for `version = "1.0.0"`),
 - runs `scripts/package.ps1 -Tag <tag>` to build and package
-  `QuackTail-<version>-win-x64.zip` + `SHA256SUMS.txt`,
-- uploads both as workflow artifacts (`quacktail-<version>-win-x64`), and
-- creates a **draft** GitHub Release with the zip and `SHA256SUMS.txt`
-  attached; publishing the draft is a manual step.
+  `QuackTail-<version>-win-x64.zip`,
+- runs `scripts/package-macos.sh --tag <tag>` to build and package
+  `QuackTail-<version>-macos-universal.zip`,
+- uploads each zip as a workflow artifact (`quacktail-<version>-win-x64`,
+  `quacktail-<version>-macos-universal`),
+- combines the checksums into one `SHA256SUMS.txt` and attaches both zips plus
+  `SHA256SUMS.txt` to the single **draft** GitHub Release; publishing the draft
+  is manual.
 
 Dry run on a test tag: dispatch the workflow by hand; it validates the tag,
 builds, packages and uploads the artifacts, but creates no release.
@@ -307,15 +380,17 @@ builds, packages and uploads the artifacts, but creates no release.
 ```sh
 gh workflow run release.yml -R quack79/quacktail --ref main -f tag=v1.0.0
 gh run download -R quack79/quacktail -n quacktail-1.0.0-win-x64
+gh run download -R quack79/quacktail -n quacktail-1.0.0-macos-universal
 ```
 
 Dispatching with a mismatched tag (e.g. `-f tag=v0.9.9`) fails at the version
-check in `scripts/package.ps1`.
+check in `scripts/package.ps1` / `scripts/package-macos.sh`.
 
 Before tagging, run `cargo fmt --check`, `cargo clippy --all-targets -- -D
-warnings`, and `cargo test`. The manual Windows QA checklist
+warnings`, and `cargo test`. The manual runtime QA checklist
 ([docs/qa-checklist.md](docs/qa-checklist.md)) was not run for v1.0.0 (owner
-decision 2026-12-18); CI covers unit tests and the Windows build.
+decision 2026-12-18; Windows QA skipped); CI covers unit tests on Linux,
+Windows and macOS, and the release workflow builds both zips.
 
 ## Licence and credits
 

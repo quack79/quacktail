@@ -8,7 +8,9 @@
 //!
 //! Portable mode: when a file named [`PORTABLE_MARKER`] or
 //! [`SETTINGS_FILE_NAME`] sits next to the executable, settings, sessions and
-//! logs live in that folder instead (see [`app_dir`]).
+//! logs live in that folder instead (see [`app_dir`]). On macOS, an executable
+//! inside `<Name>.app/Contents/MacOS` looks for those markers beside the
+//! `.app` bundle (its containing folder), never inside `Contents/MacOS`.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -39,12 +41,42 @@ fn home_dir() -> Option<PathBuf> {
     env_dir("HOME")
 }
 
-/// Directory next to the executable when it contains a portable marker
-/// (`portable` or `quacktail.json`); `None` otherwise.
-fn portable_dir_in(exe_dir: Option<&Path>) -> Option<PathBuf> {
-    let dir = exe_dir?;
+/// Returns the containing folder of a macOS `.app` bundle when `exe_dir` is
+/// `<...>/<Name>.app/Contents/MacOS`; `None` for any other layout.
+fn macos_bundle_parent(exe_dir: &Path) -> Option<&Path> {
+    if exe_dir.file_name()? != "MacOS" {
+        return None;
+    }
+    let contents = exe_dir.parent()?;
+    if contents.file_name()? != "Contents" {
+        return None;
+    }
+    let bundle = contents.parent()?;
+    let bundle_name = bundle.file_name()?.to_string_lossy();
+    if bundle_name.len() <= ".app".len() || !bundle_name.ends_with(".app") {
+        return None;
+    }
+    bundle.parent()
+}
+
+/// Directory whose portable markers apply to an executable in `exe_dir`.
+/// Inside a macOS `.app` bundle this is the folder containing the bundle;
+/// otherwise it is the executable's own directory.
+fn portable_marker_dir(exe_dir: &Path, macos: bool) -> PathBuf {
+    if macos {
+        if let Some(parent) = macos_bundle_parent(exe_dir) {
+            return parent.to_path_buf();
+        }
+    }
+    exe_dir.to_path_buf()
+}
+
+/// Folder holding portable markers when it contains `portable` or
+/// `quacktail.json`; `None` otherwise.
+fn portable_dir_in(exe_dir: Option<&Path>, macos: bool) -> Option<PathBuf> {
+    let dir = portable_marker_dir(exe_dir?, macos);
     if dir.join(PORTABLE_MARKER).exists() || dir.join(SETTINGS_FILE_NAME).exists() {
-        Some(dir.to_path_buf())
+        Some(dir)
     } else {
         None
     }
@@ -60,7 +92,15 @@ pub fn app_dir() -> Option<PathBuf> {
 }
 
 fn resolve_app_dir(platform: &Option<PathBuf>, exe_dir: Option<&Path>) -> Option<PathBuf> {
-    portable_dir_in(exe_dir).or_else(|| platform.clone())
+    resolve_app_dir_for(platform, exe_dir, cfg!(target_os = "macos"))
+}
+
+fn resolve_app_dir_for(
+    platform: &Option<PathBuf>,
+    exe_dir: Option<&Path>,
+    macos: bool,
+) -> Option<PathBuf> {
+    portable_dir_in(exe_dir, macos).or_else(|| platform.clone())
 }
 
 /// Platform-specific app directory, ignoring portable mode.
@@ -72,11 +112,7 @@ fn platform_app_dir() -> Option<PathBuf> {
 
     #[cfg(target_os = "macos")]
     {
-        home_dir().map(|home| {
-            home.join("Library")
-                .join("Application Support")
-                .join(APP_DIR_NAME)
-        })
+        home_dir().map(|home| macos_app_dir(&home))
     }
 
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
@@ -85,6 +121,14 @@ fn platform_app_dir() -> Option<PathBuf> {
             .or_else(|| home_dir().map(|home| home.join(".config")))
             .map(|dir| dir.join(APP_DIR_NAME))
     }
+}
+
+/// macOS settings location under `~/Library/Application Support/QuackTail`.
+#[cfg(target_os = "macos")]
+fn macos_app_dir(home: &Path) -> PathBuf {
+    home.join("Library")
+        .join("Application Support")
+        .join(APP_DIR_NAME)
 }
 
 /// Directory holding QuackTail's settings, logs and default sessions.
@@ -172,5 +216,77 @@ mod tests {
         );
         assert_eq!(resolve_app_dir(&None, None), None);
         let _ = std::fs::remove_dir_all(&exe_dir);
+    }
+
+    #[test]
+    fn macos_bundle_looks_for_markers_beside_app_not_inside_contents() {
+        let root = temp_dir("app-bundle");
+        let bundle = root.join("QuackTail.app");
+        let exe_dir = bundle.join("Contents").join("MacOS");
+        std::fs::create_dir_all(&exe_dir).expect("create bundle dirs");
+        let platform = Some(PathBuf::from("/fallback/app"));
+
+        // No marker anywhere: fall back to the platform directory.
+        assert_eq!(
+            resolve_app_dir_for(&platform, Some(&exe_dir), true),
+            platform
+        );
+
+        // A marker inside Contents/MacOS must be ignored.
+        std::fs::write(exe_dir.join(PORTABLE_MARKER), b"").expect("write inner marker");
+        assert_eq!(
+            resolve_app_dir_for(&platform, Some(&exe_dir), true),
+            platform
+        );
+
+        // A marker beside the .app bundle enables portable mode there.
+        std::fs::write(root.join(PORTABLE_MARKER), b"").expect("write outer marker");
+        assert_eq!(
+            resolve_app_dir_for(&platform, Some(&exe_dir), true),
+            Some(root.clone())
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn macos_non_bundle_executable_keeps_exe_dir_marker_lookup() {
+        let exe_dir = temp_dir("macos-non-bundle");
+        std::fs::write(exe_dir.join(PORTABLE_MARKER), b"").expect("write marker");
+        assert_eq!(
+            resolve_app_dir_for(&Some(PathBuf::from("/fallback/app")), Some(&exe_dir), true),
+            Some(exe_dir.clone())
+        );
+        let _ = std::fs::remove_dir_all(&exe_dir);
+    }
+
+    #[test]
+    fn macos_edge_layouts_do_not_map_to_bundle_parent() {
+        let root = temp_dir("macos-non-bundle-layout");
+        let exe_dir = root.join("Foo.app").join("Contents").join("Resources");
+        std::fs::create_dir_all(&exe_dir).expect("create dirs");
+        assert_eq!(macos_bundle_parent(&exe_dir), None);
+        assert_eq!(
+            macos_bundle_parent(
+                root.join("Foo.app")
+                    .join("Contents")
+                    .join("MacOS")
+                    .as_path()
+            ),
+            Some(root.as_path())
+        );
+        assert_eq!(
+            macos_bundle_parent(root.join(".app").join("Contents").join("MacOS").as_path()),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_platform_dir_is_application_support() {
+        assert_eq!(
+            macos_app_dir(Path::new("/Users/alice")),
+            PathBuf::from("/Users/alice/Library/Application Support/QuackTail")
+        );
     }
 }

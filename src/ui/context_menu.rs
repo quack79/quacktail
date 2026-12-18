@@ -61,16 +61,19 @@ pub(crate) fn ui(ui: &mut Ui, state: &UiState) -> Option<ActionId> {
     chosen
 }
 
-/// Formats a shortcut as menu text (`Ctrl+C`, `Shift+F2`, `Alt+Down`).
+/// Formats a shortcut as menu text for this platform (`Cmd+C` on macOS,
+/// `Ctrl+C` elsewhere; `Shift+F2`, `Alt+Down`).
 pub(crate) fn shortcut_label(shortcut: Shortcut) -> String {
+    shortcut_label_for(shortcut, cfg!(target_os = "macos"))
+}
+
+/// Platform-parameterised form of [`shortcut_label`] so both variants can be
+/// tested on any host.
+pub(crate) fn shortcut_label_for(shortcut: Shortcut, macos: bool) -> String {
     let modifiers = shortcut.modifiers;
     let mut parts: Vec<String> = Vec::new();
     if modifiers.command {
-        parts.push(if cfg!(target_os = "macos") {
-            "Cmd".to_owned()
-        } else {
-            "Ctrl".to_owned()
-        });
+        parts.push(if macos { "Cmd" } else { "Ctrl" }.to_owned());
     }
     if modifiers.ctrl && !modifiers.command {
         parts.push("Ctrl".to_owned());
@@ -85,6 +88,25 @@ pub(crate) fn shortcut_label(shortcut: Shortcut) -> String {
     parts.join("+")
 }
 
+/// Formats the registered shortcut of `id` as platform menu text, or `None`
+/// when the action is unregistered or has no shortcut.
+pub(crate) fn action_shortcut_label(state: &UiState, id: ActionId) -> Option<String> {
+    state
+        .actions
+        .get(id)
+        .and_then(|action| action.shortcut)
+        .map(shortcut_label)
+}
+
+/// Builds hover/help text with the action's shortcut in parentheses, e.g.
+/// `Find in log (Cmd+F)` on macOS.
+pub(crate) fn action_hover_text(state: &UiState, id: ActionId, text: &str) -> String {
+    match action_shortcut_label(state, id) {
+        Some(label) => format!("{text} ({label})"),
+        None => text.to_owned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -93,19 +115,42 @@ mod tests {
     #[test]
     fn shortcut_labels_include_modifiers_and_key_names() {
         assert_eq!(
-            shortcut_label(Shortcut::new(Modifiers::NONE, Key::F2)),
+            shortcut_label_for(Shortcut::new(Modifiers::NONE, Key::F2), true),
             "F2"
         );
         assert_eq!(
-            shortcut_label(Shortcut::new(Modifiers::SHIFT, Key::F2)),
+            shortcut_label_for(Shortcut::new(Modifiers::SHIFT, Key::F2), true),
             "Shift+F2"
         );
         assert_eq!(
-            shortcut_label(Shortcut::new(Modifiers::ALT, Key::ArrowDown)),
+            shortcut_label_for(Shortcut::new(Modifiers::ALT, Key::ArrowDown), true),
             "Alt+Down"
         );
-        let copy = shortcut_label(Shortcut::new(Modifiers::COMMAND, Key::C));
-        assert!(copy.ends_with("+C"));
-        assert!(copy.starts_with("Ctrl") || copy.starts_with("Cmd"));
+    }
+
+    #[test]
+    fn shortcut_label_uses_cmd_on_macos_and_ctrl_elsewhere() {
+        let copy = Shortcut::new(Modifiers::COMMAND, Key::C);
+        let wildcard = Shortcut::new(Modifiers::COMMAND.plus(Modifiers::SHIFT), Key::O);
+        assert_eq!(shortcut_label_for(copy, true), "Cmd+C");
+        assert_eq!(shortcut_label_for(wildcard, true), "Cmd+Shift+O");
+        assert_eq!(shortcut_label_for(copy, false), "Ctrl+C");
+        assert_eq!(shortcut_label_for(wildcard, false), "Ctrl+Shift+O");
+        assert_eq!(
+            shortcut_label_for(copy, cfg!(target_os = "macos")),
+            shortcut_label(copy)
+        );
+    }
+
+    #[test]
+    fn command_modifier_matches_primary_modifier_on_each_platform() {
+        let primary = if cfg!(target_os = "macos") {
+            Modifiers::MAC_CMD | Modifiers::COMMAND
+        } else {
+            Modifiers::CTRL | Modifiers::COMMAND
+        };
+        assert!(primary.matches_logically(Modifiers::COMMAND));
+        assert!(primary.matches_logically(Shortcut::new(Modifiers::COMMAND, Key::C).modifiers));
+        assert!(!Modifiers::MAC_CMD.matches_logically(Modifiers::COMMAND));
     }
 }
