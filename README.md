@@ -2,11 +2,13 @@
 
 [![CI](https://github.com/quack79/quacktail-rs/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/quack79/quacktail-rs/actions/workflows/ci.yml)
 
-A small Rust + egui/eframe prototype of QuackTail, the Windows log-tail viewer
-(C#/WinForms), built to find out whether a Rust rewrite would feel better with
-huge log files: fast to open, smooth to scroll, light on memory.
+QuackTail v1.0 is a full rewrite in Rust + egui/eframe of QuackTail, the
+Windows log-tail viewer. It replaces the C#/WinForms QuackTail 3.x line and is
+designed for huge log files: fast to open, smooth to follow and scroll, light on
+memory. See [CHANGELOG.md](CHANGELOG.md) for the v1.0.0 release notes.
 
-This repository is standalone and unrelated to the main QuackTail source tree.
+The v1.0 portable zip is Windows x64 only; there is no installer. Settings
+start fresh (`quacktail.json`) and C# 3.x settings/sessions are not imported.
 
 ## Run
 
@@ -27,7 +29,12 @@ cargo run --release --bin genlog -- append logs/big-1gb.log --rate 1000 --durati
 Set `QUACKTAIL_TIMING=1` to print timing traces to stderr: process start to
 first frame, open time, indexing completion, and per-frame UI work.
 
-### Portable zip
+### Downloads and portable zip
+
+Release builds are published as `QuackTail-<version>-win-x64.zip` on the
+[Releases page](https://github.com/quack79/quacktail/releases) with a matching
+`SHA256SUMS.txt`. Extract it to any folder and run `QuackTail.exe`; no
+installer is involved. The portable zip is Windows x64 only.
 
 `scripts/package.ps1` builds the Windows x64 release and packages it as
 `dist/QuackTail-<version>-win-x64.zip` (flat archive: `QuackTail.exe`,
@@ -65,31 +72,54 @@ be moved or deleted without leaving state behind.
 | Action | Shortcut / place |
 | --- | --- |
 | Open file | File > Open…, Ctrl/Cmd+O, or Open… in the tab bar; files can also be dropped on the window |
-| Find (next / previous) | Ctrl/Cmd+F; Enter = next, Shift+Enter = previous, Esc cancels a running search (otherwise closes) |
+| Open wildcard monitor | File > Open Wildcard Monitor…, Ctrl/Cmd+Shift+O |
+| Close tab | Ctrl/Cmd+F4, or the tab context menu |
+| Sessions | File > Open Session… / Save Session… / Close Session (`*.qtsession`) |
+| Find (next / previous) | Ctrl/Cmd+F; Enter = next, Shift+Enter = previous, F3 = next, Shift+F3 = previous; Esc cancels a running search (otherwise closes) |
 | Go to line | Ctrl/Cmd+G (1-based line number) |
 | Follow toggle | Toolbar `Follow`, or scroll to the bottom; scrolling up pauses it |
 | Highlight rules | View > Highlighting… or the toolbar button |
-| Dark / light theme | View > Dark / Light, toolbar `Theme`, or Ctrl/Cmd+T (persisted) |
+| Next / previous highlight | Alt+Down / Alt+Up |
+| Quick keyword bar | Toolbar per tab: keyword, Highlight + colour, Filter, Invert |
+| Bookmarks | Ctrl/Cmd+F2 toggle, F2 next, Shift/Cmd+F2 previous, Edit > Clear Bookmarks |
+| Copy / select all | Ctrl/Cmd+C / Ctrl/Cmd+A; double-click selects a word |
+| Clear / Reopen / Pause | Ctrl/Cmd+L / Ctrl/Cmd+R / Edit > Pause Window |
+| View options | View > View Options… (per tab, Apply to All, Save as Default) |
+| Tiling | Window > Tabs, Tile Horizontally, Tile Vertically, Close All |
+| Dark / light / system theme | View > Light / Dark / Follow system, or Ctrl/Cmd+T (persisted) |
+| Always on top | File > Always on top |
 
-## What is in the prototype
+## Features in v1.0
 
 - **Tail engine** (`src/engine/`): sparse byte-offset index (one checkpoint per
   1024 lines), lazy block reads, instant tail preview with background indexing,
-  follow-appends, truncation and rotation/replacement detection, missing-file
-  recovery, `.gz` snapshots, UTF-8/UTF-16 LE/BE BOM detection with Windows-1252
-  fallback (via `encoding_rs`).
-- **UI** (`src/app.rs`, `src/main.rs`): eframe 0.36 (glow) window, multiple
-  tabs, virtualised log view (`ScrollArea::show_rows`) with 10M rows, follow
+  follow-appends, truncation, rotation/replacement and in-place rewrite
+  detection, missing-file recovery, `.gz` snapshots, UTF-8/UTF-16 LE/BE BOM
+  detection with Windows-1252 fallback (via `encoding_rs`) and a per-file
+  encoding picker in the status bar.
+- **UI** (`src/app.rs`, `src/main.rs`, `src/ui/`): eframe 0.36 (glow) window,
+  multiple tabs, virtualised log view (`ScrollArea::show_rows`) with 10M rows,
+  horizontal scrolling for long lines, text selection/copy, bookmarks, follow
   with scroll-up pause, status bar (line count / size / encoding / gzip /
-  following / indexing progress), dark and light themes, non-blocking native
-  open dialog (`rfd::AsyncFileDialog` on a worker thread), drag-and-drop,
-  AccessKit accessibility exposed for the window, tabs, menus and visible rows.
-- **Highlighting and search** (`src/highlight.rs`, `src/search.rs`): ordered
-  text or regex rules → line colour with defaults ERROR (red), WARN (amber),
-  INFO (normal); rule editor with enable/disable, text/regex, case sensitivity,
-  colour picker, validation, Up/Down reordering. Find next/previous with
-  wrap-around, hit-row highlight, jump-to-line; search runs on a cancellable
-  worker thread with progress (`Searching… N%`).
+  following / indexing progress), Light/Dark/Follow system themes, split and
+  tiled layouts, non-blocking native open dialog (`rfd::AsyncFileDialog` on a
+  worker thread), drag-and-drop, sessions, per-tab View Options, AccessKit
+  accessibility exposed for the window, tabs, menus and visible rows.
+- **Highlighting and search** (`src/highlight.rs`, `src/search.rs`,
+  `src/filter.rs`): ordered text or regex rules with keyword-only or whole-line
+  colouring, text/background colours, alert marker, hit counter, defaults
+  ERROR (red), WARN (amber), INFO (normal); rule editor with enable/disable,
+  text/regex, case sensitivity, colour picker, validation, Up/Down reordering.
+  Quick keyword bar for highlight, filter and invert; Goto Next/Previous
+  Highlight; Find next/previous with match case, wrap-around, hit-row
+  highlight, jump-to-line; search runs on a cancellable worker thread with
+  progress (`Searching… N%`).
+- **Shell and platform** (`src/platform/`, `src/settings/`): command line
+  (files, `.qtsession` sessions, wildcards, `--help`, `--version`), single
+  instance forwarding paths to the running window over an authenticated local
+  named pipe, recent files and sessions, wildcard monitor, app log and crash
+  log, Check for Updates, About dialog, portable mode, window state and Always
+  on top.
 - **Follow watcher** (`src/engine/watch.rs`): `notify` file-change notifications
   (kqueue on macOS, ReadDirectoryChangesW on Windows, inotify on Linux) with
   200 ms batch coalescing, per-row galley caching and low-frequency fallback
@@ -102,12 +132,12 @@ be moved or deleted without leaving state behind.
   --lines` / `--size`, optional `--gzip`) and real-time appender (`append
   --rate --duration`).
 
-## Out of scope
+## Not in v1.0
 
-Plugin system, installer, settings database/config migration, event log
-viewer, tray icon, monitors/notifications, external tools, MRU, bookmarks,
-text selection/copy, line wrapping, regex search. The prototype has no CLI
-flags other than the file paths.
+Plugin system, installer, settings/session import from QuackTail 3.x, event log
+viewer, tray icon, monitors/notifications, external tools, regex search in
+Find, line wrapping, detached OS windows (views stay in the main window as tabs
+or tiled panes), non-Windows builds.
 
 ## Design notes
 
@@ -192,23 +222,28 @@ probe using `LogFile` / `search` directly.
 
 ## Known limits
 
+- **Windows runtime was not manually QA'd for v1.0.0** (owner decision
+  2026-12-18). CI runs unit tests, clippy, fmt on Linux/Windows and builds the
+  Windows release. The manual checklist is in
+  [docs/qa-checklist.md](docs/qa-checklist.md) for a later pass.
 - Background search runs against a reader snapshot cloned when the search
   starts, so lines appended while it runs are not included until the next
   search. Cancelling stops at the next 1024-line chunk boundary (typically a
   few ms, bounded by one disk read).
 - `.gz` files are decompressed into memory (not streamed like the C# version),
   and are read-only snapshots.
-- A file rewritten in place to the same or a larger size between two polls is
-  not detected (identity and shrink checks only); appends to an existing file
-  are.
-- Lines longer than the viewport are truncated, not wrapped or horizontally
-  scrollable; text cannot be selected or copied.
+- Quick Filter regex matching across more than 256 KiB of a single giant line
+  is approximate: the filter engine streams oversized lines in a 256 KiB
+  sliding window, so a match spanning more than that window inside one line may
+  be missed.
+- Find searches plain text, not regular expressions.
+- Settings and sessions use the v1.0 JSON format; C# 3.x `xQuackTail.db`
+  settings and `.xml` sessions are not imported.
+- Sessions save each log's path as an absolute path, so a saved session keeps
+  working when opened from another folder (missing logs are skipped with a
+  message).
 - The scroll offset is `f32` (egui): at 10M rows × 18 px the bottom tolerance is
   scaled to compensate for 16 px steps; no visual glitches were observed.
-- `cargo check --all-targets` was also run from macOS for
-  `x86_64-pc-windows-msvc` and `x86_64-unknown-linux-gnu` and passes, but
-  Windows-only behaviour (hidden release console, embedded exe icon, UI
-  Automation tree) and the Linux runtime have not been exercised on those OSes.
 - macOS uses notify's kqueue backend (watches both the file and its parent
   directory): FSEvents does not report writes to a still-open file until close.
   On network drives without reliable notifications the 2 s/5 s fallback poll
@@ -220,32 +255,43 @@ probe using `LogFile` / `search` directly.
 ## Layout
 
 ```
-src/lib.rs          library root (engine, highlight, search, app)
-src/main.rs         eframe entry point
-src/app.rs          egui UI
-src/engine/mod.rs   LogFile: index, lazy open, follow, rotation, gzip, tests
-src/engine/encoding.rs  detection and line scanning/decoding, tests
-src/engine/watch.rs notify watcher with batching, tests
-src/highlight.rs    keyword rules, tests
-src/search.rs       find forward/backward, background SearchJob, jump-to-line parsing, tests
-src/bin/genlog.rs   log generator and real-time appender
-scripts/package.ps1 portable Windows x64 zip (QuackTail-<version>-win-x64.zip) + SHA256SUMS.txt
-.github/workflows/  ci.yml (fmt/clippy/test on Linux+Windows) and release.yml (tag release)
-build.rs            Windows icon + VERSIONINFO resource embedding (no-op elsewhere)
-assets/icon/        QuackTail.ico (16-256 px), quacktail-16..256.png
+src/lib.rs            library root (engine, highlight, search, app)
+src/main.rs           eframe entry point
+src/app.rs            eframe App glue over UiState
+src/actions.rs        action registry, shortcuts, menu placement
+src/config.rs         settings/session/view config model
+src/filter.rs         filtered line index for quick filter
+src/highlight.rs      keyword rules, spans, hit counters
+src/search.rs         find forward/backward, background SearchJob, jump-to-line
+src/selection.rs      text selection model
+src/bookmarks.rs      per-tab bookmarks
+src/session.rs        .qtsession save/open/restore
+src/recent.rs         recent files and sessions
+src/engine/           LogFile index/lazy open/follow/rotation/gzip, encoding, watcher, wildcard
+src/ui/               tabs, view, toolbar, find, status, menu, dialogs, theme, layout, window
+src/platform/         CLI, single instance, update check, logging
+src/settings/         settings paths/portable mode and store
+src/bin/genlog.rs     log generator and real-time appender
+scripts/package.ps1   portable Windows x64 zip (QuackTail-<version>-win-x64.zip) + SHA256SUMS.txt
+.github/workflows/    ci.yml (fmt/clippy/test on Linux+Windows) and release.yml (tag release)
+docs/qa-checklist.md  manual Windows 10/11 QA checklist (not yet run for v1.0.0)
+build.rs              Windows icon + VERSIONINFO resource embedding (no-op elsewhere)
+assets/icon/          QuackTail.ico (16-256 px), quacktail-16..256.png
 ```
 
 Checks: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
-`cargo test` (58 tests: 52 library tests for engine/watch/search/highlight plus
-6 genlog tests); cross-target `cargo check --all-targets --target
+`cargo test`; cross-target `cargo check --all-targets --target
 x86_64-pc-windows-msvc` and `--target x86_64-unknown-linux-gnu`. Measured
 before/after comparisons in the table re-ran the pre-fix binary (`dc1ce86`) on
 the same Mac in the same session.
 
 ## Releasing
 
+Release notes live in [CHANGELOG.md](CHANGELOG.md). The v1.0.0 notes match the
+version in `Cargo.toml`; the portable zip is Windows x64 only.
+
 `.github/workflows/release.yml` builds the portable zip on `windows-latest`.
-On a `v*` tag pushed to `quack79/quacktail-rs` it:
+On a `v*` tag pushed to `quack79/quacktail` it:
 
 - fails the job unless the tag is exactly `v` plus the `version` in
   `Cargo.toml` (e.g. `v1.0.0` for `version = "1.0.0"`), and
@@ -259,12 +305,17 @@ Dry run on a test tag: dispatch the workflow by hand; it validates the tag,
 builds, packages and uploads the artifacts, but creates no release.
 
 ```sh
-gh workflow run release.yml -R quack79/quacktail-rs --ref main -f tag=v1.0.0
-gh run download -R quack79/quacktail-rs -n quacktail-1.0.0-win-x64
+gh workflow run release.yml -R quack79/quacktail --ref main -f tag=v1.0.0
+gh run download -R quack79/quacktail -n quacktail-1.0.0-win-x64
 ```
 
 Dispatching with a mismatched tag (e.g. `-f tag=v0.9.9`) fails at the version
 check in `scripts/package.ps1`.
+
+Before tagging, run `cargo fmt --check`, `cargo clippy --all-targets -- -D
+warnings`, and `cargo test`. The manual Windows QA checklist
+([docs/qa-checklist.md](docs/qa-checklist.md)) was not run for v1.0.0 (owner
+decision 2026-12-18); CI covers unit tests and the Windows build.
 
 ## Licence and credits
 
