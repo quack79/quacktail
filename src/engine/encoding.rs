@@ -35,7 +35,56 @@ pub fn bom_len(kind: EncodingKind) -> usize {
     match kind {
         EncodingKind::Utf8Bom => 3,
         EncodingKind::Utf16Le | EncodingKind::Utf16Be => 2,
-        EncodingKind::Utf8 | EncodingKind::Windows1252 => 0,
+        EncodingKind::Utf8 | EncodingKind::Windows1252 | EncodingKind::Ascii => 0,
+    }
+}
+
+/// Choice list for the status-bar encoding picker (`None` = auto-detect).
+pub const ENCODING_CHOICES: [Option<EncodingKind>; 7] = [
+    None,
+    Some(EncodingKind::Utf8),
+    Some(EncodingKind::Utf8Bom),
+    Some(EncodingKind::Utf16Le),
+    Some(EncodingKind::Utf16Be),
+    Some(EncodingKind::Windows1252),
+    Some(EncodingKind::Ascii),
+];
+
+/// Display label for an encoding picker choice (`Auto` for `None`).
+pub fn choice_label(choice: Option<EncodingKind>) -> &'static str {
+    match choice {
+        Some(kind) => kind.label(),
+        None => "Auto",
+    }
+}
+
+/// Length of the BOM actually present at the start of `sample` when decoded as
+/// `kind`. Unlike [`bom_len`], forcing an encoding on a BOM-less file must not
+/// skip bytes that are not a BOM.
+pub fn bom_len_in(sample: &[u8], kind: EncodingKind) -> usize {
+    match kind {
+        EncodingKind::Utf8 | EncodingKind::Utf8Bom => {
+            if sample.starts_with(&[0xEF, 0xBB, 0xBF]) {
+                3
+            } else {
+                0
+            }
+        }
+        EncodingKind::Utf16Le => {
+            if sample.starts_with(&[0xFF, 0xFE]) {
+                2
+            } else {
+                0
+            }
+        }
+        EncodingKind::Utf16Be => {
+            if sample.starts_with(&[0xFE, 0xFF]) {
+                2
+            } else {
+                0
+            }
+        }
+        EncodingKind::Windows1252 | EncodingKind::Ascii => 0,
     }
 }
 
@@ -180,9 +229,10 @@ fn newline_pair(lo: u8, hi: u8, little_endian: bool) -> bool {
 pub fn decode_lines(bytes: &[u8], kind: EncodingKind) -> Vec<String> {
     match kind {
         EncodingKind::Utf16Le | EncodingKind::Utf16Be => decode_utf16_lines(bytes, kind),
-        EncodingKind::Utf8 | EncodingKind::Utf8Bom | EncodingKind::Windows1252 => {
-            decode_byte_lines(bytes, kind)
-        }
+        EncodingKind::Utf8
+        | EncodingKind::Utf8Bom
+        | EncodingKind::Windows1252
+        | EncodingKind::Ascii => decode_byte_lines(bytes, kind),
     }
 }
 
@@ -266,11 +316,18 @@ fn decode_utf16_lines(bytes: &[u8], kind: EncodingKind) -> Vec<String> {
 }
 
 fn decode_raw(kind: EncodingKind, bytes: &[u8]) -> String {
+    if kind == EncodingKind::Ascii {
+        return bytes
+            .iter()
+            .map(|&byte| if byte < 0x80 { byte as char } else { '?' })
+            .collect();
+    }
     let encoding = match kind {
         EncodingKind::Utf8 | EncodingKind::Utf8Bom => encoding_rs::UTF_8,
         EncodingKind::Utf16Le => encoding_rs::UTF_16LE,
         EncodingKind::Utf16Be => encoding_rs::UTF_16BE,
         EncodingKind::Windows1252 => encoding_rs::WINDOWS_1252,
+        EncodingKind::Ascii => unreachable!("ASCII handled above"),
     };
     encoding.decode_without_bom_handling(bytes).0.into_owned()
 }

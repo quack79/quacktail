@@ -48,6 +48,7 @@ pub enum EncodingKind {
     Utf16Le,
     Utf16Be,
     Windows1252,
+    Ascii,
 }
 
 impl EncodingKind {
@@ -57,7 +58,30 @@ impl EncodingKind {
             EncodingKind::Utf8Bom => "UTF-8 BOM",
             EncodingKind::Utf16Le => "UTF-16 LE",
             EncodingKind::Utf16Be => "UTF-16 BE",
-            EncodingKind::Windows1252 => "Windows-1252",
+            EncodingKind::Windows1252 => "Windows-1252 (ANSI)",
+            EncodingKind::Ascii => "ASCII",
+        }
+    }
+
+    /// Parses a display label or common C#/aliases back to an encoding kind.
+    /// `Auto`/`Default` and unknown labels return `None`.
+    pub fn from_label(label: &str) -> Option<Self> {
+        match label.trim().to_ascii_uppercase().as_str() {
+            "UTF8" | "UTF-8" => Some(EncodingKind::Utf8),
+            "UTF8 BOM" | "UTF-8 BOM" | "UTF-8 WITH BOM" => Some(EncodingKind::Utf8Bom),
+            "UNICODE" | "UNICODE (UTF16 LE)" | "UTF16" | "UTF-16" | "UTF-16 LE" | "UTF16LE"
+            | "UTF-16LE" => Some(EncodingKind::Utf16Le),
+            "UNICODE (UTF16 BE)" | "BIGENDIANUNICODE" | "UTF16BE" | "UTF-16BE" | "UTF-16 BE" => {
+                Some(EncodingKind::Utf16Be)
+            }
+            "WINDOWS-1252"
+            | "WINDOWS-1252 (ANSI)"
+            | "WINDOWS1252"
+            | "1252"
+            | "ANSI"
+            | "DEFAULT" => Some(EncodingKind::Windows1252),
+            "ASCII" => Some(EncodingKind::Ascii),
+            _ => None,
         }
     }
 }
@@ -82,6 +106,8 @@ pub struct FileStatus {
 pub struct LogFile {
     path: PathBuf,
     encoding: EncodingKind,
+    /// User-selected encoding override; `None` means auto-detect on open/reload.
+    forced_encoding: Option<EncodingKind>,
     file: File,
     identity: Handle,
     error: Option<String>,
@@ -221,27 +247,58 @@ impl LogFile {
     /// Opens a plain or `.gz` log file. Builds the sparse line index without keeping
     /// the file contents in memory.
     pub fn open(path: &Path) -> Result<LogFile, String> {
-        let loaded = load_path(path)?;
-        Ok(Self::from_loaded(path, loaded))
+        Self::open_with_encoding(path, None)
+    }
+
+    /// Opens a plain or `.gz` log file with an optional encoding override
+    /// (`None` auto-detects). Builds the sparse line index without keeping the
+    /// file contents in memory.
+    pub fn open_with_encoding(
+        path: &Path,
+        encoding: Option<EncodingKind>,
+    ) -> Result<LogFile, String> {
+        let loaded = load_path(path, encoding)?;
+        Ok(Self::from_loaded(path, loaded, encoding))
     }
 
     /// Opens a plain log file immediately with a tail preview and builds its sparse
     /// index on a background thread. `.gz` files are loaded synchronously as snapshots.
     pub fn open_lazy(path: &Path) -> Result<LogFile, String> {
-        let loaded = load_path_lazy(path)?;
-        Ok(Self::from_loaded(path, loaded))
+        Self::open_lazy_with_encoding(path, None)
     }
 
-    fn from_loaded(path: &Path, loaded: Loaded) -> LogFile {
+    /// Like [`Self::open_lazy`], with an optional encoding override.
+    pub fn open_lazy_with_encoding(
+        path: &Path,
+        encoding: Option<EncodingKind>,
+    ) -> Result<LogFile, String> {
+        let loaded = load_path_lazy(path, encoding)?;
+        Ok(Self::from_loaded(path, loaded, encoding))
+    }
+
+    fn from_loaded(path: &Path, loaded: Loaded, forced_encoding: Option<EncodingKind>) -> LogFile {
         LogFile {
             path: path.to_path_buf(),
             encoding: loaded.encoding,
+            forced_encoding,
             file: loaded.file,
             identity: loaded.identity,
             error: None,
             content: loaded.content,
             reloads: 0,
         }
+    }
+
+    /// The user-selected encoding override, or `None` when auto-detecting.
+    pub fn forced_encoding(&self) -> Option<EncodingKind> {
+        self.forced_encoding
+    }
+
+    /// Changes the encoding override and reloads the file. If the reload fails
+    /// the previous content is kept and the error is exposed via [`Self::status`].
+    pub fn set_encoding(&mut self, encoding: Option<EncodingKind>) {
+        self.forced_encoding = encoding;
+        self.reload();
     }
 
     /// Counter bumped whenever the file is reloaded from disk. Watchers can use
@@ -285,6 +342,7 @@ impl LogFile {
         Ok(LogFile {
             path: self.path.clone(),
             encoding: self.encoding,
+            forced_encoding: self.forced_encoding,
             file,
             identity,
             error: None,
@@ -627,9 +685,10 @@ impl LogFile {
         changed
     }
 
-    /// Forces a fresh lazy reload (re-detect encoding, new preview, background re-index).
+    /// Forces a fresh lazy reload (re-detect encoding unless one is forced, new
+    /// preview, background re-index).
     pub fn reload(&mut self) {
-        match load_path_lazy(&self.path) {
+        match load_path_lazy(&self.path, self.forced_encoding) {
             Ok(loaded) => self.apply_loaded(loaded),
             Err(err) => self.error = Some(err),
         }
@@ -645,7 +704,7 @@ impl LogFile {
     }
 
     fn reload_sync_inner(&mut self) -> Result<(), String> {
-        let loaded = load_path(&self.path)?;
+        let loaded = load_path(&self.path, self.forced_encoding)?;
         self.apply_loaded(loaded);
         Ok(())
     }
@@ -663,7 +722,7 @@ impl LogFile {
 
     fn start_lazy_reload_and_report(&mut self) -> bool {
         let previous_error = self.error.clone();
-        match load_path_lazy(&self.path) {
+        match load_path_lazy(&self.path, self.forced_encoding) {
             Ok(loaded) => {
                 self.apply_loaded(loaded);
                 true
@@ -787,7 +846,7 @@ fn push_checkpoint(checkpoints: &mut Vec<u64>, offset: u64) {
     }
 }
 
-fn load_path(path: &Path) -> Result<Loaded, String> {
+fn load_path(path: &Path, forced_encoding: Option<EncodingKind>) -> Result<Loaded, String> {
     let mut file =
         File::open(path).map_err(|err| format!("open {} failed: {err}", path.display()))?;
     let metadata = file
@@ -819,8 +878,8 @@ fn load_path(path: &Path) -> Result<Loaded, String> {
             .map_err(|err| format!("decompress {} failed: {err}", path.display()))?;
 
         let sample_len = decompressed.len().min(encoding::SAMPLE_BYTES);
-        let kind = encoding::detect(&decompressed[..sample_len]);
-        let bom = encoding::bom_len(kind);
+        let kind = forced_encoding.unwrap_or_else(|| encoding::detect(&decompressed[..sample_len]));
+        let bom = encoding::bom_len_in(&decompressed, kind);
         let lines = encoding::decode_lines_from_start(&decompressed, kind, bom);
         let mtime = metadata.modified().ok();
         return Ok(Loaded {
@@ -835,8 +894,8 @@ fn load_path(path: &Path) -> Result<Loaded, String> {
         });
     }
 
-    let kind = encoding::detect(&sample);
-    let bom_len = (encoding::bom_len(kind) as u64).min(disk_len);
+    let kind = forced_encoding.unwrap_or_else(|| encoding::detect(&sample));
+    let bom_len = (encoding::bom_len_in(&sample, kind) as u64).min(disk_len);
     let (checkpoints, line_count, unterminated_last) =
         build_index(&mut file, kind, bom_len, disk_len)
             .map_err(|err| format!("index {} failed: {err}", path.display()))?;
@@ -858,7 +917,7 @@ fn load_path(path: &Path) -> Result<Loaded, String> {
     })
 }
 
-fn load_path_lazy(path: &Path) -> Result<Loaded, String> {
+fn load_path_lazy(path: &Path, forced_encoding: Option<EncodingKind>) -> Result<Loaded, String> {
     let mut file =
         File::open(path).map_err(|err| format!("open {} failed: {err}", path.display()))?;
     let metadata = file
@@ -871,11 +930,11 @@ fn load_path_lazy(path: &Path) -> Result<Loaded, String> {
     let is_gzip =
         has_gz_extension(path) || (sample.len() >= 2 && sample[0] == 0x1F && sample[1] == 0x8B);
     if is_gzip {
-        return load_path(path);
+        return load_path(path, forced_encoding);
     }
 
-    let kind = encoding::detect(&sample);
-    let bom_len = (encoding::bom_len(kind) as u64).min(disk_len);
+    let kind = forced_encoding.unwrap_or_else(|| encoding::detect(&sample));
+    let bom_len = (encoding::bom_len_in(&sample, kind) as u64).min(disk_len);
     let identity = Handle::from_file(
         file.try_clone()
             .map_err(|err| format!("clone {} failed: {err}", path.display()))?,
@@ -931,7 +990,7 @@ fn read_tail_preview(
     kind: EncodingKind,
     file_len: u64,
 ) -> std::io::Result<Vec<String>> {
-    let bom = (encoding::bom_len(kind) as u64).min(file_len);
+    let bom = (read_bom_len(file, kind)? as u64).min(file_len);
     let content_len = file_len - bom;
     let requested = content_len.min(TAIL_PREVIEW_BYTES as u64);
     if requested == 0 {
@@ -961,6 +1020,22 @@ fn read_tail_preview(
         lines = lines.split_off(keep_from);
     }
     Ok(lines)
+}
+
+/// Reads the first few bytes to determine the BOM length actually present for
+/// `kind` (a forced encoding must not skip bytes that are not its BOM).
+fn read_bom_len(file: &mut File, kind: EncodingKind) -> std::io::Result<usize> {
+    let mut sample = [0u8; 3];
+    file.seek(SeekFrom::Start(0))?;
+    let mut filled = 0;
+    while filled < sample.len() {
+        let read = file.read(&mut sample[filled..])?;
+        if read == 0 {
+            break;
+        }
+        filled += read;
+    }
+    Ok(encoding::bom_len_in(&sample[..filled], kind))
 }
 
 fn read_sample(file: &mut File) -> std::io::Result<Vec<u8>> {
@@ -1478,10 +1553,104 @@ mod tests {
 
         let mut log = LogFile::open(&path).unwrap();
         assert_eq!(log.status().encoding, EncodingKind::Windows1252);
-        assert_eq!(log.status().encoding.label(), "Windows-1252");
+        assert_eq!(log.status().encoding.label(), "Windows-1252 (ANSI)");
         assert_eq!(log.line_count(), 2);
         assert_eq!(log.line(0).as_deref(), Some("café"));
         assert_eq!(log.line(1).as_deref(), Some("naïve"));
+    }
+
+    #[test]
+    fn encoding_labels_round_trip() {
+        use crate::engine::encoding::ENCODING_CHOICES;
+        for choice in ENCODING_CHOICES.into_iter().flatten() {
+            assert_eq!(EncodingKind::from_label(choice.label()), Some(choice));
+        }
+        assert_eq!(EncodingKind::from_label("UTF8"), Some(EncodingKind::Utf8));
+        assert_eq!(
+            EncodingKind::from_label("Unicode (UTF16 LE)"),
+            Some(EncodingKind::Utf16Le)
+        );
+        assert_eq!(
+            EncodingKind::from_label("Default"),
+            Some(EncodingKind::Windows1252)
+        );
+        assert_eq!(EncodingKind::from_label("Auto"), None);
+    }
+
+    #[test]
+    fn forced_utf16_le_without_bom() {
+        let dir = TempDir::new("forced-utf16le");
+        let path = dir.file("le-no-bom.log");
+        let mut bytes = Vec::new();
+        for unit in "alpha\nbeta\r\nγ".encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        fs::write(&path, bytes).unwrap();
+
+        let mut log = LogFile::open_with_encoding(&path, Some(EncodingKind::Utf16Le)).unwrap();
+        assert_eq!(log.forced_encoding(), Some(EncodingKind::Utf16Le));
+        assert_eq!(log.status().encoding, EncodingKind::Utf16Le);
+        assert_eq!(log.line_count(), 3);
+        assert_eq!(log.lines(0, 5), vec!["alpha", "beta", "γ"]);
+        assert!(!log.poll());
+
+        append(&path, &0x000Au16.to_le_bytes());
+        append(&path, &0x0064u16.to_le_bytes());
+        append(&path, &0x000Au16.to_le_bytes());
+        assert!(log.poll());
+        assert_eq!(log.lines(0, 10), vec!["alpha", "beta", "γ", "d"]);
+    }
+
+    #[test]
+    fn forced_utf16_be_without_bom() {
+        let dir = TempDir::new("forced-utf16be");
+        let path = dir.file("be-no-bom.log");
+        let mut bytes = Vec::new();
+        for unit in "one\ntwo\n".encode_utf16() {
+            bytes.extend_from_slice(&unit.to_be_bytes());
+        }
+        fs::write(&path, bytes).unwrap();
+
+        let mut log = LogFile::open_with_encoding(&path, Some(EncodingKind::Utf16Be)).unwrap();
+        assert_eq!(log.status().encoding, EncodingKind::Utf16Be);
+        assert_eq!(log.lines(0, 5), vec!["one", "two"]);
+    }
+
+    #[test]
+    fn set_encoding_override_reloads_and_keeps_choice() {
+        let dir = TempDir::new("set-encoding");
+        let path = dir.file("utf16-no-bom.log");
+        let mut bytes = Vec::new();
+        for unit in "first\nsecond\n".encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        fs::write(&path, bytes).unwrap();
+
+        let mut log = LogFile::open(&path).unwrap();
+        assert_eq!(log.forced_encoding(), None);
+        assert_eq!(log.status().encoding, EncodingKind::Utf8);
+
+        log.set_encoding(Some(EncodingKind::Utf16Le));
+        assert_eq!(log.forced_encoding(), Some(EncodingKind::Utf16Le));
+        wait_until_indexed(&mut log);
+        assert_eq!(log.status().encoding, EncodingKind::Utf16Le);
+        assert_eq!(log.lines(0, 5), vec!["first", "second"]);
+
+        log.set_encoding(None);
+        assert_eq!(log.forced_encoding(), None);
+        wait_until_indexed(&mut log);
+        assert_eq!(log.status().encoding, EncodingKind::Utf8);
+    }
+
+    #[test]
+    fn forced_ascii_replaces_high_bytes() {
+        let dir = TempDir::new("forced-ascii");
+        let path = dir.file("ascii.log");
+        fs::write(&path, b"caf\xe9\nok\n").unwrap();
+
+        let mut log = LogFile::open_with_encoding(&path, Some(EncodingKind::Ascii)).unwrap();
+        assert_eq!(log.status().encoding, EncodingKind::Ascii);
+        assert_eq!(log.lines(0, 5), vec!["caf?", "ok"]);
     }
 
     #[test]
