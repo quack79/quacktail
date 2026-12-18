@@ -910,8 +910,15 @@ mod tests {
         );
         assert_eq!(job.progress(), 1.0);
 
-        let mut job =
-            SearchJob::start(&log, query("", false), None, 5, SearchDirection::Forward).unwrap();
+        let mut job = SearchJob::start(
+            &log,
+            query("", false),
+            None,
+            5,
+            SearchDirection::Forward,
+            true,
+        )
+        .unwrap();
         assert_eq!(
             finish_job(&mut job),
             SearchOutcome {
@@ -1031,7 +1038,7 @@ mod tests {
         let q = query("TARGET", false);
 
         let mut job =
-            SearchJob::start(&log, q.clone(), None, 2500, SearchDirection::Forward).unwrap();
+            SearchJob::start(&log, q.clone(), None, 2500, SearchDirection::Forward, true).unwrap();
         assert_eq!(
             finish_job(&mut job),
             SearchOutcome {
@@ -1042,7 +1049,7 @@ mod tests {
         assert_eq!(job.progress(), 1.0);
 
         let mut job =
-            SearchJob::start(&log, q.clone(), None, 2500, SearchDirection::Backward).unwrap();
+            SearchJob::start(&log, q.clone(), None, 2500, SearchDirection::Backward, true).unwrap();
         assert_eq!(
             finish_job(&mut job),
             SearchOutcome {
@@ -1053,7 +1060,7 @@ mod tests {
 
         // Starting just after the only match scans to the end and wraps back to it.
         let mut job =
-            SearchJob::start(&log, q, Some(1500), 2500, SearchDirection::Forward).unwrap();
+            SearchJob::start(&log, q, Some(1500), 2500, SearchDirection::Forward, true).unwrap();
         assert_eq!(
             finish_job(&mut job),
             SearchOutcome {
@@ -1075,8 +1082,15 @@ mod tests {
         let q = query("missing-needle", false);
 
         // Cancel while the scan is in flight; the job must finish promptly with no hit.
-        let mut job =
-            SearchJob::start(&log, q.clone(), None, line_count, SearchDirection::Forward).unwrap();
+        let mut job = SearchJob::start(
+            &log,
+            q.clone(),
+            None,
+            line_count,
+            SearchDirection::Forward,
+            true,
+        )
+        .unwrap();
         let wait_started = Instant::now();
         while job.progress() == 0.0 && wait_started.elapsed() < Duration::from_secs(2) {
             std::thread::sleep(Duration::from_millis(1));
@@ -1100,7 +1114,7 @@ mod tests {
 
         // Dropping a job cancels and joins the worker before returning.
         let mut job =
-            SearchJob::start(&log, q, None, line_count, SearchDirection::Forward).unwrap();
+            SearchJob::start(&log, q, None, line_count, SearchDirection::Forward, true).unwrap();
         let progress = job.progress.clone();
         let total = job.total_lines as u64;
         job.cancel();
