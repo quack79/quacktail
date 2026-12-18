@@ -24,11 +24,8 @@ fn env_dir(key: &str) -> Option<PathBuf> {
     non_empty(std::env::var_os(key)).map(PathBuf::from)
 }
 
-#[cfg(target_os = "windows")]
-fn home_dir() -> Option<PathBuf> {
-    env_dir("USERPROFILE")
-}
-
+/// Home directory for the Unix config fallbacks (unused on Windows, which
+/// uses `%LOCALAPPDATA%`).
 #[cfg(not(target_os = "windows"))]
 fn home_dir() -> Option<PathBuf> {
     env_dir("HOME")
