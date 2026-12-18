@@ -25,7 +25,7 @@ impl QuacktailApp {
         }
     }
 
-    /// Enables timing traces on stderr (see README `QUACKTAIL_TIMING`).
+    /// Enables timing traces on stderr (see docs/building.md).
     pub fn enable_timing(&mut self, started: Instant) {
         self.state.enable_timing(started);
     }
