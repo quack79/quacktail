@@ -30,6 +30,26 @@ bd close <id>               # when the acceptance criteria pass
 
 `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`.
 
+## Module map
+
+- `src/main.rs`: eframe entry point (window options, icon, CLI paths).
+- `src/app.rs`: eframe `App` glue over `UiState` only (<300 lines).
+- `src/actions.rs`: `Action` descriptor (id, label, shortcut, enabled, run),
+  `ActionRegistry`, `ActionId`, `Shortcut`, menu placement. Each UI module
+  registers its own actions in `register(&mut ActionRegistry)`; menus, shortcuts
+  and toolbar buttons all dispatch through the registry, so a lane adds a command
+  in its own file.
+- `src/ui/mod.rs`: shared `UiState`, `Theme`, frame orchestration, timings.
+- `src/ui/tabs.rs`: `Tab`, open/close tabs, tab bar, open dialog, watcher creation.
+- `src/ui/view.rs`: log view rendering, scroll/follow, row cache, highlighting
+  editor, theme/follow actions.
+- `src/ui/toolbar.rs`: toolbar buttons (dispatch registered actions).
+- `src/ui/find.rs`: find/go-to bars, background search jobs and polling.
+- `src/ui/status.rs`: status bar.
+- `src/ui/menu.rs`: menu bar built from the action registry, Quit action.
+- `src/engine/`: `LogFile` index/lazy loads/follow/rotation/gzip, encoding and
+  notify watcher; `src/highlight.rs`: rules; `src/search.rs`: find/jump.
+
 ## Committing
 
 Several agent threads commit to `main` here. Stage files by path (never `git add -A`) and
