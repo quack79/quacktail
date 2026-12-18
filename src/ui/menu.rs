@@ -124,6 +124,7 @@ mod tests {
 
     #[test]
     fn recent_labels_distinguish_sessions() {
+        assert_eq!(recent_label(0, Path::new("/logs/app.log")), "1. app.log");
         assert_eq!(
             recent_label(2, Path::new("/logs/work.qtsession")),
             "3. work.qtsession (session)"

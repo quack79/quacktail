@@ -547,8 +547,8 @@ impl RowCache {
     }
 }
 
-/// Jumps the view to `line_index` (0-based in the visible view), selecting it
-/// and following when it is the last line.
+/// Jumps the view to display row `line_index` (0-based in the visible view),
+/// selecting it and following when it is the last line.
 pub(crate) fn jump_to_line(tab: &mut Tab, line_index: usize, line_count: usize) {
     tab.view.highlight_row = Some(line_index);
     tab.view.selection.click(line_index, false);
@@ -563,6 +563,22 @@ pub(crate) fn jump_to_line(tab: &mut Tab, line_index: usize, line_count: usize) 
             fraction: 1.0 / 3.0,
         }
     });
+}
+
+/// Jumps to a 0-based file line, translating it to its filtered display row
+/// when a quick filter is active. Returns `false` when the line is filtered out.
+pub(crate) fn jump_to_file_line(tab: &mut Tab, file_line: usize, file_line_count: usize) -> bool {
+    let Some(display_row) =
+        quickbar::file_to_display(tab.filter.as_ref(), file_line, file_line_count)
+    else {
+        return false;
+    };
+    let display_count = row_count(tab);
+    if display_row >= display_count {
+        return false;
+    }
+    jump_to_line(tab, display_row, display_count);
+    true
 }
 
 /// Number of display rows in the view (filtered rows when a quick filter is
@@ -630,27 +646,7 @@ fn copy_selection(state: &mut UiState) {
             let last = (*range.end()).min(line_count.saturating_sub(1));
             if start <= last {
                 let Tab { log, filter, .. } = tab;
-                let filter = filter.as_ref();
-                let result = selection::copy_lines(
-                    start,
-                    line_count,
-                    selection::LINE_SEPARATOR,
-                    selection::MAX_COPY_LINES,
-                    selection::MAX_COPY_BYTES,
-                    |at, count| {
-                        if filter.is_some() {
-                            (at..at.saturating_add(count))
-                                .filter_map(|row| {
-                                    let file_row =
-                                        quickbar::display_to_file(filter, row, log.line_count())?;
-                                    log.line(file_row)
-                                })
-                                .collect()
-                        } else {
-                            log.lines(at, count)
-                        }
-                    },
-                );
+                let result = copy_display_range(log, filter.as_ref(), start, last);
                 if !result.text.is_empty() {
                     let status = result.capped.then(|| {
                         format!(
@@ -668,6 +664,35 @@ fn copy_selection(state: &mut UiState) {
         state.ctx.copy_text(text);
         state.status_note = status.or_else(|| Some("Copied selection".to_owned()));
     }
+}
+
+/// Copies inclusive display rows `start..=last` (bounded to that selection).
+fn copy_display_range(
+    log: &mut crate::engine::LogFile,
+    filter: Option<&crate::filter::FilterIndex>,
+    start: usize,
+    last: usize,
+) -> selection::CopyResult {
+    let log_line_count = log.line_count();
+    selection::copy_lines(
+        start,
+        last.saturating_add(1),
+        selection::LINE_SEPARATOR,
+        selection::MAX_COPY_LINES,
+        selection::MAX_COPY_BYTES,
+        |at, count| {
+            if filter.is_some() {
+                (at..at.saturating_add(count))
+                    .filter_map(|row| {
+                        let file_row = quickbar::display_to_file(filter, row, log_line_count)?;
+                        log.line(file_row)
+                    })
+                    .collect()
+            } else {
+                log.lines(at, count)
+            }
+        },
+    )
 }
 
 fn toggle_bookmark(state: &mut UiState) {
@@ -741,6 +766,9 @@ fn toggle_pause(state: &mut UiState) {
     };
     tab.view.paused = !tab.view.paused;
     let paused = tab.view.paused;
+    if let Some(filter) = &tab.filter {
+        filter.set_paused(paused);
+    }
     if !paused {
         // Catch up immediately: the poll loop skips paused tabs.
         if tab.view.follow {
@@ -763,6 +791,7 @@ fn clear_log(state: &mut UiState) {
         return;
     };
     tab.log.clear();
+    quickbar::rebuild_filter(tab);
     tab.view.selection.clear();
     tab.view.bookmarks.clear();
     tab.view.highlight_row = None;
@@ -999,6 +1028,7 @@ pub(crate) fn central_ui(ui: &mut Ui, state: &mut UiState) {
         if tab.view.seen_generation != generation {
             tab.view.reset_for_reload(generation);
         }
+        quickbar::sync_filter(tab);
         let bookmark_style = BookmarkStyle::from_config(&tab.config.bookmarks);
         let bookmark_text = rgb_color(bookmark_style.text);
         let bookmark_background = rgb_color(bookmark_style.background);
@@ -1035,11 +1065,7 @@ pub(crate) fn central_ui(ui: &mut Ui, state: &mut UiState) {
         let file_line_count = log.line_count();
         let line_count = quickbar::display_row_count(file_line_count, filter.as_ref());
         let show_line_numbers = !log.is_indexing();
-        let hit_row = if filter.is_some() {
-            None
-        } else {
-            highlight_row.filter(|&row| row < file_line_count)
-        };
+        let hit_row = highlight_row.filter(|&row| row < line_count);
         let following = *follow;
 
         // Use the current frame's available height, so panel changes (find bar,
@@ -1774,6 +1800,132 @@ mod tests {
         assert_eq!(scan(false, Some(1), &log), Some(3)); // wraps
         assert_eq!(scan(false, Some(3), &log), Some(1));
         assert_eq!(scan(false, Some(4), &log), Some(3));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    fn temp_path(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "quacktail-view-{tag}-{}-{}.log",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_nanos())
+        ))
+    }
+
+    fn view_test_tab(log: crate::engine::LogFile, config: crate::config::ViewConfig) -> Tab {
+        let generation = log.reload_generation();
+        let line_count = log.line_count();
+        Tab {
+            id: 1,
+            path: std::path::PathBuf::new(),
+            log,
+            watcher: None,
+            watch_generation: generation,
+            view: ViewState::new(),
+            find: crate::ui::find::FindState::default(),
+            highlighter: Highlighter::new(&config.keywords),
+            config,
+            unread: false,
+            warning: false,
+            filter: None,
+            filter_error: None,
+            activity: crate::highlight::ActivityTracker::new(generation, line_count),
+        }
+    }
+
+    fn wait_for_filter(tab: &mut Tab) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while tab
+            .filter
+            .as_ref()
+            .is_some_and(|filter| filter.is_building())
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "filter did not finish building"
+        );
+        assert!(tab.filter.is_some(), "filter should be active");
+    }
+
+    #[test]
+    fn copy_range_is_bounded_unfiltered_and_filtered() {
+        let path = temp_path("copy");
+        std::fs::write(&path, b"info\nERROR one\ninfo2\nERROR two\n").unwrap();
+        let mut log = crate::engine::LogFile::open(&path).unwrap();
+
+        let single = copy_display_range(&mut log, None, 0, 0);
+        assert_eq!(single.text, "info");
+        assert_eq!(single.lines, 1);
+        assert_eq!(single.total_lines, 1);
+        assert!(!single.capped);
+
+        let middle = copy_display_range(&mut log, None, 1, 2);
+        assert_eq!(
+            middle.text,
+            format!("ERROR one{}info2", selection::LINE_SEPARATOR)
+        );
+        assert_eq!(middle.lines, 2);
+
+        let filter = crate::filter::FilterIndex::start(
+            &log,
+            crate::filter::FilterSpec::keyword("error", false, false),
+        )
+        .unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while filter.is_building() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!filter.is_building());
+
+        let filtered_single = copy_display_range(&mut log, Some(&filter), 0, 0);
+        assert_eq!(filtered_single.text, "ERROR one");
+        assert_eq!(filtered_single.lines, 1);
+        let filtered_pair = copy_display_range(&mut log, Some(&filter), 0, 1);
+        assert_eq!(
+            filtered_pair.text,
+            format!("ERROR one{}ERROR two", selection::LINE_SEPARATOR)
+        );
+        assert_eq!(filtered_pair.lines, 2);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn jump_to_file_line_translates_through_quick_filter() {
+        let path = temp_path("jump-filter");
+        std::fs::write(&path, b"info\nneedle line\nneedle two\n").unwrap();
+        let log = crate::engine::LogFile::open(&path).unwrap();
+        let config = crate::config::ViewConfig {
+            quick_filter: true,
+            quick_keyword: "needle".into(),
+            ..crate::config::ViewConfig::default()
+        };
+        let mut tab = view_test_tab(log, config);
+        quickbar::poll_filters(std::slice::from_mut(&mut tab));
+        wait_for_filter(&mut tab);
+        assert_eq!(
+            quickbar::display_row_count(tab.log.line_count(), tab.filter.as_ref()),
+            2
+        );
+
+        assert!(jump_to_file_line(&mut tab, 1, 3));
+        assert_eq!(tab.view.selection.focus_row(), Some(0));
+        assert_eq!(tab.view.highlight_row, Some(0));
+        assert!(matches!(
+            tab.view.pending_scroll,
+            Some(PendingScroll::Line { index: 0, .. })
+        ));
+
+        tab.view.selection.clear();
+        tab.view.highlight_row = None;
+        tab.view.pending_scroll = None;
+        assert!(!jump_to_file_line(&mut tab, 0, 3));
+        assert_eq!(tab.view.selection.focus_row(), None);
+        assert_eq!(tab.view.highlight_row, None);
+        assert!(tab.view.pending_scroll.is_none());
         let _ = std::fs::remove_file(&path);
     }
 }

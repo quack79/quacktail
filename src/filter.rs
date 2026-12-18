@@ -2,11 +2,12 @@
 //! Filtered line index for the quick keyword bar.
 //!
 //! [`FilterIndex::start`] builds a display-row -> file-line map in a background
-//! thread. Each matching line costs 4 bytes (`u32` file line number). While the
-//! log is followed, the worker polls its own reader, tests appended lines and
-//! appends their indices to the map; rotation, truncation and in-place rewrites
-//! rebuild the map. Frames never block on scanning a large file: poll
-//! [`FilterIndex::progress`] / [`FilterIndex::is_building`] for progress.
+//! thread. Each matching line costs 4 bytes (`u32` file line number). The UI
+//! wakes the worker after polling the active log; the worker tests appended
+//! lines and appends their indices to the map, and rebuilds on rotation,
+//! truncation and in-place rewrites. Frames never block on scanning a large
+//! file: poll [`FilterIndex::progress`] / [`FilterIndex::is_building`] for
+//! progress.
 //!
 //! ```ignore
 //! let filter = FilterIndex::start(&tab.log, FilterSpec::keyword("error", false, false))?;
@@ -15,7 +16,7 @@
 //! ```
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::Duration;
@@ -24,9 +25,6 @@ use regex::{Regex, RegexBuilder};
 
 use crate::engine::LogFile;
 
-/// How often the background worker checks the source for appended lines or a
-/// rotation when nobody called [`FilterIndex::trigger`].
-const POLL_INTERVAL: Duration = Duration::from_millis(200);
 /// Lines decoded per batch while scanning; keeps progress smooth and locks short.
 const SCAN_BATCH_LINES: usize = 2048;
 
@@ -107,6 +105,7 @@ struct Shared {
     progress: AtomicU32,
     building: AtomicBool,
     stop: AtomicBool,
+    paused: AtomicBool,
 }
 
 impl Shared {
@@ -120,6 +119,7 @@ impl Shared {
             progress: AtomicU32::new(0.0f32.to_bits()),
             building: AtomicBool::new(true),
             stop: AtomicBool::new(false),
+            paused: AtomicBool::new(false),
         }
     }
 
@@ -147,6 +147,10 @@ impl Shared {
 /// Background display-row -> file-line map for one filter spec.
 pub struct FilterIndex {
     spec: FilterSpec,
+    /// Log generation the map was started from (rotation / reload / encoding).
+    origin_generation: u64,
+    /// Clear offset the map's indices are relative to.
+    origin_display_base: usize,
     shared: Arc<Shared>,
     trigger: mpsc::Sender<()>,
     worker: Option<JoinHandle<()>>,
@@ -163,6 +167,8 @@ impl FilterIndex {
         if log.is_indexing() {
             return Err("file is still indexing".to_owned());
         }
+        let origin_generation = log.reload_generation();
+        let origin_display_base = log.display_base();
         let source = log.clone_for_search()?;
         let shared = Arc::new(Shared::new());
         let (trigger, trigger_rx) = mpsc::channel::<()>();
@@ -173,6 +179,8 @@ impl FilterIndex {
             .map_err(|err| format!("spawn filter worker failed: {err}"))?;
         Ok(FilterIndex {
             spec,
+            origin_generation,
+            origin_display_base,
             shared,
             trigger,
             worker: Some(worker),
@@ -189,6 +197,13 @@ impl FilterIndex {
         self.shared.map().matches.len()
     }
 
+    /// Number of matching display rows whose file line is below `limit`.
+    /// Clamps rows to the active log's visible line count.
+    pub fn len_up_to(&self, limit: usize) -> usize {
+        let map = self.shared.map();
+        map.matches.partition_point(|&line| (line as usize) < limit)
+    }
+
     /// Whether no lines match the filter so far.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
@@ -201,6 +216,28 @@ impl FilterIndex {
             .matches
             .get(display_row)
             .map(|&line| line as usize)
+    }
+
+    /// Maps a 0-based file line number to its filtered display row.
+    pub fn file_to_display(&self, file_line: usize) -> Option<usize> {
+        let key = u32::try_from(file_line).ok()?;
+        self.shared.map().matches.binary_search(&key).ok()
+    }
+
+    /// Whether this map was built from the same log generation and Clear
+    /// coordinate space as `log`.
+    pub fn matches_log(&self, log: &LogFile) -> bool {
+        self.origin_generation == log.reload_generation()
+            && self.origin_display_base == log.display_base()
+    }
+
+    /// Freezes or resumes following the source; while paused the worker never
+    /// polls the file, so appended lines cannot change the map.
+    pub fn set_paused(&self, paused: bool) {
+        let was = self.shared.paused.swap(paused, Ordering::AcqRel);
+        if was && !paused {
+            self.trigger();
+        }
     }
 
     /// Build progress in `0.0..=1.0`; `1.0` when the current build is complete.
@@ -224,8 +261,8 @@ impl FilterIndex {
         self.shared.map().error.clone()
     }
 
-    /// Wakes the background worker to check for changes immediately instead of
-    /// waiting for its next poll tick.
+    /// Wakes the background worker to poll its source for changes. The UI calls
+    /// this after polling the active log.
     pub fn trigger(&self) {
         let _ = self.trigger.send(());
     }
@@ -252,12 +289,18 @@ fn worker_loop(
     let mut ok = full_rebuild(&mut source, &matcher, &shared, &mut synced_lines, 0.0);
 
     while ok && !shared.stop.load(Ordering::Acquire) {
-        match trigger_rx.recv_timeout(POLL_INTERVAL) {
-            Ok(()) | Err(RecvTimeoutError::Timeout) => {}
-            Err(RecvTimeoutError::Disconnected) => break,
+        // Polling is driven by the UI after it polls the active log, so the
+        // worker cannot advance ahead of the view (or observe a rotation the
+        // view has not applied yet).
+        match trigger_rx.recv() {
+            Ok(()) => {}
+            Err(_) => break,
         }
         if shared.stop.load(Ordering::Acquire) {
             break;
+        }
+        if shared.paused.load(Ordering::Acquire) {
+            continue;
         }
         let changed = source.poll();
         if shared.stop.load(Ordering::Acquire) {
@@ -300,14 +343,29 @@ fn worker_loop(
                 );
             } else {
                 let target = source.line_count();
-                let progressed = scan_range(
-                    &mut source,
-                    &matcher,
-                    &shared,
-                    &mut synced_lines,
-                    target,
-                    None,
-                );
+                let mut progressed = false;
+                let mut usable = true;
+                if changed {
+                    // The previously final line may have been unterminated and
+                    // completed (or grown) in place at the same index.
+                    if rescan_last_line(&mut source, &matcher, &shared, synced_lines) {
+                        progressed = true;
+                    } else {
+                        usable = false;
+                    }
+                }
+                if usable
+                    && scan_range(
+                        &mut source,
+                        &matcher,
+                        &shared,
+                        &mut synced_lines,
+                        target,
+                        None,
+                    )
+                {
+                    progressed = true;
+                }
                 if progressed {
                     shared.set_progress(1.0);
                 }
@@ -366,6 +424,43 @@ fn full_rebuild(
         shared.set_progress(1.0);
     }
     ok
+}
+
+/// Re-evaluates the last scanned line at `synced_lines - 1`, replacing its
+/// match if the line changed in place (an unterminated final line completed).
+fn rescan_last_line(
+    source: &mut LogFile,
+    matcher: &LineMatcher,
+    shared: &Shared,
+    synced_lines: usize,
+) -> bool {
+    if synced_lines == 0 {
+        return true;
+    }
+    let index = synced_lines - 1;
+    let Ok(index_u32) = u32::try_from(index) else {
+        shared.map().error = Some("file has too many lines to filter".to_owned());
+        return false;
+    };
+    let lines = source.lines(index, 1);
+    let Some(line) = lines.first() else {
+        let message = source
+            .status()
+            .error
+            .unwrap_or_else(|| "filter source is unavailable".to_owned());
+        shared.map().error = Some(message);
+        return false;
+    };
+    let matched = matcher.matches(line);
+    let mut map = shared.map();
+    if map.matches.last().copied() == Some(index_u32) {
+        map.matches.pop();
+    }
+    if matched {
+        map.matches.push(index_u32);
+    }
+    map.error = None;
+    true
 }
 
 /// Scans file lines `[*synced_lines, target)` in batches, appending matches to
@@ -436,7 +531,7 @@ mod tests {
     use std::io::Write as _;
     use std::path::{Path, PathBuf};
     use std::sync::atomic::AtomicU64;
-    use std::time::{Instant, SystemTime, UNIX_EPOCH};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
     static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -665,6 +760,113 @@ mod tests {
         assert_eq!(filter.display_to_file(1), Some(1000));
         assert_eq!(filter.source_lines(), total);
         assert_eq!(filter.progress(), 1.0);
+    }
+
+    #[test]
+    fn completes_unterminated_last_line_match() {
+        let dir = TempDir::new("partial-complete");
+        let path = dir.file("app.log");
+        fs::write(&path, b"info one\nERR").unwrap();
+        let log = LogFile::open(&path).unwrap();
+
+        let filter = FilterIndex::start(&log, FilterSpec::keyword("error", false, false)).unwrap();
+        wait_for(&filter, Duration::from_secs(5), |filter| {
+            !filter.is_building()
+        });
+        assert!(rows(&filter).is_empty());
+
+        append(&path, b"OR\n");
+        filter.trigger();
+        wait_for(&filter, Duration::from_secs(5), |filter| {
+            rows(filter) == vec![1]
+        });
+        assert_eq!(filter.source_lines(), 2);
+    }
+
+    #[test]
+    fn removes_match_when_unterminated_last_line_changes() {
+        let dir = TempDir::new("partial-change");
+        let path = dir.file("app.log");
+        fs::write(&path, b"ERROR").unwrap();
+        let log = LogFile::open(&path).unwrap();
+
+        let filter = FilterIndex::start(&log, FilterSpec::regex("^ERROR$", true, false)).unwrap();
+        wait_for(&filter, Duration::from_secs(5), |filter| {
+            !filter.is_building()
+        });
+        assert_eq!(rows(&filter), vec![0]);
+
+        // The first line becomes "ERRORx" (no longer a match); a new matching
+        // line follows it.
+        append(&path, b"x\nERROR\n");
+        filter.trigger();
+        wait_for(&filter, Duration::from_secs(5), |filter| {
+            rows(filter) == vec![1]
+        });
+        assert_eq!(filter.source_lines(), 2);
+    }
+
+    #[test]
+    fn maps_file_lines_both_directions_and_tracks_log_state() {
+        let dir = TempDir::new("state");
+        let path = dir.file("app.log");
+        fs::write(
+            &path,
+            b"info one\nerror one\nwarn two\nerror two\ninfo three\n",
+        )
+        .unwrap();
+        let mut log = LogFile::open(&path).unwrap();
+        let filter = FilterIndex::start(&log, FilterSpec::keyword("error", false, false)).unwrap();
+        wait_for(&filter, Duration::from_secs(5), |filter| {
+            !filter.is_building()
+        });
+        assert_eq!(filter.file_to_display(1), Some(0));
+        assert_eq!(filter.file_to_display(2), None);
+        assert_eq!(filter.file_to_display(3), Some(1));
+        assert_eq!(filter.file_to_display(4), None);
+        assert_eq!(filter.len_up_to(2), 1);
+        assert_eq!(filter.len_up_to(4), 2);
+        assert!(filter.matches_log(&log));
+
+        // Clear changes the coordinate space the map's indices describe.
+        log.clear();
+        assert!(!filter.matches_log(&log));
+
+        // Rotation bumps the log generation without changing the origin stamp.
+        let rotated = FilterIndex::start(&log, FilterSpec::keyword("error", false, false)).unwrap();
+        wait_for(&rotated, Duration::from_secs(5), |filter| {
+            !filter.is_building()
+        });
+        assert!(rotated.matches_log(&log));
+        let moved = dir.file("app.log.1");
+        fs::rename(&path, &moved).unwrap();
+        fs::write(&path, b"info\nerror new\n").unwrap();
+        assert!(log.poll());
+        assert!(!rotated.matches_log(&log));
+    }
+
+    #[test]
+    fn paused_filter_does_not_advance() {
+        let dir = TempDir::new("pause");
+        let path = dir.file("app.log");
+        fs::write(&path, b"error one\n").unwrap();
+        let log = LogFile::open(&path).unwrap();
+        let filter = FilterIndex::start(&log, FilterSpec::keyword("error", false, false)).unwrap();
+        wait_for(&filter, Duration::from_secs(5), |filter| {
+            !filter.is_building()
+        });
+        assert_eq!(rows(&filter), vec![0]);
+
+        filter.set_paused(true);
+        append(&path, b"error two\n");
+        filter.trigger();
+        std::thread::sleep(Duration::from_millis(120));
+        assert_eq!(rows(&filter), vec![0]);
+
+        filter.set_paused(false);
+        wait_for(&filter, Duration::from_secs(5), |filter| {
+            rows(filter) == vec![0, 1]
+        });
     }
 
     #[test]

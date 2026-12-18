@@ -6,6 +6,7 @@ use std::time::Duration;
 use eframe::egui::{self, Key, Modifiers, Ui};
 
 use crate::actions::{Action, ActionId, ActionRegistry, Menu, MenuPlacement, Shortcut};
+use crate::engine::LogFile;
 use crate::search::{self, SearchDirection, SearchJob, SearchQuery};
 use crate::ui::tabs::Tab;
 use crate::ui::view;
@@ -72,6 +73,23 @@ fn find_again(state: &mut UiState, direction: SearchDirection) {
     }
 }
 
+/// Coordinate space a search's line indices belong to: rotation/reload
+/// generation and Clear offset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SearchCoordinate {
+    generation: u64,
+    display_base: usize,
+}
+
+impl SearchCoordinate {
+    fn of(log: &LogFile) -> Self {
+        Self {
+            generation: log.reload_generation(),
+            display_base: log.display_base(),
+        }
+    }
+}
+
 pub(crate) struct SearchState {
     pub(crate) open: bool,
     pub(crate) query: String,
@@ -80,6 +98,7 @@ pub(crate) struct SearchState {
     pub(crate) focus_requested: bool,
     pub(crate) last_hit: Option<usize>,
     pub(crate) job: Option<SearchJob>,
+    pub(crate) coordinate: Option<SearchCoordinate>,
     pub(crate) status: Option<String>,
     pub(crate) status_is_error: bool,
 }
@@ -94,6 +113,7 @@ impl Default for SearchState {
             focus_requested: false,
             last_hit: None,
             job: None,
+            coordinate: None,
             status: None,
             status_is_error: false,
         }
@@ -263,10 +283,17 @@ pub(crate) fn goto_bar_ui(ui: &mut Ui, state: &mut UiState) {
         } else if submit {
             match search::parse_line_number(&tab.find.goto.input, line_count) {
                 Some(line_index) => {
-                    view::jump_to_line(tab, line_index, line_count);
-                    tab.find.goto.open = false;
-                    tab.find.goto.error = None;
-                    tab.find.goto.input.clear();
+                    if view::jump_to_file_line(tab, line_index, line_count) {
+                        tab.find.goto.open = false;
+                        tab.find.goto.error = None;
+                        tab.find.goto.input.clear();
+                    } else {
+                        tab.find.goto.error = Some(format!(
+                            "Line {} is hidden by the quick filter.",
+                            format_thousands(line_index + 1)
+                        ));
+                        response.request_focus();
+                    }
                 }
                 None => {
                     tab.find.goto.error = Some(if line_count == 0 {
@@ -301,6 +328,14 @@ pub(crate) fn goto_bar_ui(ui: &mut Ui, state: &mut UiState) {
 
 pub(crate) fn poll_search_jobs(tabs: &mut [Tab]) {
     for tab in tabs {
+        let coordinate = SearchCoordinate::of(&tab.log);
+        if tab.find.search.coordinate != Some(coordinate) {
+            tab.find.search.job = None;
+            tab.find.search.last_hit = None;
+            tab.find.search.status = None;
+            tab.find.search.status_is_error = false;
+            tab.find.search.coordinate = Some(coordinate);
+        }
         let Some(job) = tab.find.search.job.as_mut() else {
             continue;
         };
@@ -314,12 +349,16 @@ pub(crate) fn poll_search_jobs(tabs: &mut [Tab]) {
                     tab.find.search.last_hit = Some(hit);
                     tab.find.search.status_is_error = false;
                     let label = format!("Line {}", format_thousands(hit + 1));
-                    tab.find.search.status = Some(if outcome.wrapped {
-                        format!("{label} (wrapped)")
+                    if view::jump_to_file_line(tab, hit, line_count) {
+                        tab.find.search.status = Some(if outcome.wrapped {
+                            format!("{label} (wrapped)")
+                        } else {
+                            label
+                        });
                     } else {
-                        label
-                    });
-                    view::jump_to_line(tab, hit, line_count);
+                        tab.find.search.status =
+                            Some(format!("{label} is hidden by the quick filter"));
+                    }
                 }
                 None => {
                     tab.find.search.last_hit = None;
@@ -335,9 +374,16 @@ pub(crate) fn poll_search_jobs(tabs: &mut [Tab]) {
 }
 
 fn perform_search(tab: &mut Tab, direction: SearchDirection) {
+    let coordinate = SearchCoordinate::of(&tab.log);
     let search = &mut tab.find.search;
     // Cancel any in-flight search before validating the new one.
     search.job = None;
+    if search.coordinate != Some(coordinate) {
+        search.last_hit = None;
+        search.status = None;
+        search.status_is_error = false;
+        search.coordinate = Some(coordinate);
+    }
     if tab.log.is_indexing() {
         search.status = Some("Indexing in progress…".to_owned());
         search.status_is_error = false;
@@ -364,6 +410,7 @@ fn perform_search(tab: &mut Tab, direction: SearchDirection) {
     match SearchJob::start(&tab.log, query, current, line_count, direction, search.wrap) {
         Ok(job) => {
             search.job = Some(job);
+            search.coordinate = Some(coordinate);
             search.status = Some("Searching… 0%".to_owned());
             search.status_is_error = false;
         }
@@ -376,5 +423,200 @@ fn perform_search(tab: &mut Tab, direction: SearchDirection) {
             });
             search.status_is_error = !still_indexing;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::ViewConfig;
+    use crate::highlight::{ActivityTracker, Highlighter};
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
+
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_path(tag: &str) -> PathBuf {
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "quacktail-find-{tag}-{}-{}-{}.log",
+            std::process::id(),
+            id,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |elapsed| elapsed.as_nanos())
+        ))
+    }
+
+    fn test_tab(log: LogFile, config: ViewConfig) -> Tab {
+        let generation = log.reload_generation();
+        let line_count = log.line_count();
+        Tab {
+            id: 1,
+            path: PathBuf::new(),
+            log,
+            watcher: None,
+            watch_generation: generation,
+            view: view::ViewState::new(),
+            find: FindState::default(),
+            highlighter: Highlighter::new(&config.keywords),
+            config,
+            unread: false,
+            warning: false,
+            filter: None,
+            filter_error: None,
+            activity: ActivityTracker::new(generation, line_count),
+        }
+    }
+
+    fn wait_filter(tab: &mut Tab) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while tab
+            .filter
+            .as_ref()
+            .is_some_and(|filter| filter.is_building())
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(Instant::now() < deadline, "filter did not finish building");
+        assert!(tab.filter.is_some(), "filter should be active");
+    }
+
+    /// Waits until the background search has produced its outcome but has not
+    /// been polled into the UI state yet.
+    fn wait_search_finished(tab: &mut Tab) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match tab.find.search.job.as_ref() {
+                Some(job) if job.progress() >= 1.0 => {
+                    std::thread::sleep(Duration::from_millis(20));
+                    break;
+                }
+                Some(_) => {
+                    assert!(Instant::now() < deadline, "search did not finish");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                None => break,
+            }
+        }
+    }
+
+    fn finish_search(tab: &mut Tab) {
+        wait_search_finished(tab);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            poll_search_jobs(std::slice::from_mut(tab));
+            if tab.find.search.job.is_none() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "search did not finish");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn stale_search_results_are_discarded_after_clear_and_rotation() {
+        // Clear changes the coordinate space (display_base).
+        let path = temp_path("stale-clear");
+        fs::write(&path, b"needle one\nother\n").unwrap();
+        let log = LogFile::open(&path).unwrap();
+        let mut tab = test_tab(log, ViewConfig::default());
+        tab.find.search.query = "needle".into();
+        perform_search(&mut tab, SearchDirection::Forward);
+        wait_search_finished(&mut tab);
+        assert!(tab.find.search.job.is_some());
+
+        tab.log.clear();
+        poll_search_jobs(std::slice::from_mut(&mut tab));
+        assert!(tab.find.search.job.is_none());
+        assert_eq!(tab.find.search.last_hit, None);
+        assert_eq!(tab.find.search.status, None);
+        assert!(!tab.find.search.status_is_error);
+        assert_eq!(tab.view.highlight_row, None);
+        assert!(!tab.view.selection.has_content());
+
+        // Rotation changes the log generation while the old hit index still
+        // exists in the replacement file.
+        let path2 = temp_path("stale-rotate");
+        fs::write(&path2, b"needle one\nother\n").unwrap();
+        let log2 = LogFile::open(&path2).unwrap();
+        let mut tab2 = test_tab(log2, ViewConfig::default());
+        tab2.find.search.query = "needle".into();
+        perform_search(&mut tab2, SearchDirection::Forward);
+        wait_search_finished(&mut tab2);
+        assert!(tab2.find.search.job.is_some());
+        let old_generation = tab2.log.reload_generation();
+
+        let moved = path2.with_extension("log.1");
+        fs::rename(&path2, &moved).unwrap();
+        fs::write(&path2, b"needle two\nother\n").unwrap();
+        assert!(tab2.log.poll());
+        assert_ne!(tab2.log.reload_generation(), old_generation);
+        poll_search_jobs(std::slice::from_mut(&mut tab2));
+        assert!(tab2.find.search.job.is_none());
+        assert_eq!(tab2.find.search.last_hit, None);
+        assert_eq!(tab2.find.search.status, None);
+        assert_eq!(tab2.view.highlight_row, None);
+        assert!(!tab2.view.selection.has_content());
+
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&path2);
+        let _ = fs::remove_file(&moved);
+    }
+
+    #[test]
+    fn find_jumps_to_translated_filtered_row_and_reports_hidden_hits() {
+        let path = temp_path("filtered-jump");
+        fs::write(&path, b"info\nneedle alpha\ninfo2\n").unwrap();
+        let log = LogFile::open(&path).unwrap();
+        let config = ViewConfig {
+            quick_filter: true,
+            quick_keyword: "needle".into(),
+            ..ViewConfig::default()
+        };
+        let mut tab = test_tab(log, config);
+        crate::ui::quickbar::poll_filters(std::slice::from_mut(&mut tab));
+        wait_filter(&mut tab);
+        assert_eq!(
+            crate::ui::quickbar::display_row_count(tab.log.line_count(), tab.filter.as_ref()),
+            1
+        );
+
+        tab.find.search.query = "needle".into();
+        perform_search(&mut tab, SearchDirection::Forward);
+        finish_search(&mut tab);
+        assert_eq!(tab.find.search.last_hit, Some(1));
+        assert_eq!(tab.find.search.status.as_deref(), Some("Line 2"));
+        assert_eq!(tab.view.selection.focus_row(), Some(0));
+        assert_eq!(tab.view.highlight_row, Some(0));
+
+        // A hit on a line the filter hides is reported instead of jumping.
+        let hidden_path = temp_path("hidden-hit");
+        fs::write(&hidden_path, b"needle hidden\ninfo\n").unwrap();
+        let hidden_log = LogFile::open(&hidden_path).unwrap();
+        let hidden_config = ViewConfig {
+            quick_filter: true,
+            quick_keyword: "info".into(),
+            ..ViewConfig::default()
+        };
+        let mut hidden = test_tab(hidden_log, hidden_config);
+        crate::ui::quickbar::poll_filters(std::slice::from_mut(&mut hidden));
+        wait_filter(&mut hidden);
+        hidden.find.search.query = "needle".into();
+        perform_search(&mut hidden, SearchDirection::Forward);
+        finish_search(&mut hidden);
+        assert_eq!(hidden.find.search.last_hit, Some(0));
+        assert_eq!(
+            hidden.find.search.status.as_deref(),
+            Some("Line 1 is hidden by the quick filter")
+        );
+        assert_eq!(hidden.view.highlight_row, None);
+        assert!(!hidden.view.selection.has_content());
+
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_file(&hidden_path);
     }
 }

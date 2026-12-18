@@ -19,8 +19,8 @@ use crate::ui::{format_thousands, UiState};
 
 /// Repaint cadence while a filter is building (progress updates).
 const FILTER_BUILDING_REPAINT: Duration = Duration::from_millis(120);
-/// Repaint cadence while following a filtered view; the filter worker polls for
-/// appended lines on its own timer.
+/// Repaint cadence while following a filtered view; the filter worker follows
+/// appended lines after the active log is polled.
 const FILTER_FOLLOW_REPAINT: Duration = Duration::from_millis(250);
 
 /// Draws the quick keyword row for the active tab.
@@ -95,7 +95,8 @@ pub(crate) fn toolbar_ui(ui: &mut Ui, state: &mut UiState) {
                 let color = ui.visuals().error_fg_color;
                 ui.colored_label(color, error);
             } else {
-                ui.label(format!("{} lines", format_thousands(filter.len())));
+                let rows = filter.len_up_to(tab.log.line_count());
+                ui.label(format!("{} lines", format_thousands(rows)));
             }
         }
     });
@@ -118,10 +119,18 @@ pub(crate) fn rebuild_filter(tab: &mut Tab) {
     tab.filter = None;
     tab.filter_error = None;
     match start_filter(&tab.log, &tab.config) {
-        Ok(Some(index)) => tab.filter = Some(index),
+        Ok(Some(index)) => {
+            index.set_paused(tab.view.paused);
+            tab.filter = Some(index);
+        }
         Ok(None) => {}
         Err(err) => tab.filter_error = Some(err),
     }
+    // Display rows changed meaning, so row-indexed view state is stale.
+    tab.view.selection.clear();
+    tab.view.bookmarks.clear();
+    tab.view.highlight_row = None;
+    tab.view.row_cache.clear();
 }
 
 /// Starts a background filter index from `config`, or `Ok(None)` when quick
@@ -149,17 +158,29 @@ pub(crate) fn start_filter(
 /// Keeps filter indices in sync with the quick settings and file indexing.
 pub(crate) fn poll_filters(tabs: &mut [Tab]) {
     for tab in tabs {
-        let wanted = tab.config.quick_filter && !tab.config.quick_keyword.is_empty();
-        if !wanted {
-            if tab.filter.is_some() || tab.filter_error.is_some() {
-                tab.filter = None;
-                tab.filter_error = None;
-            }
-            continue;
-        }
-        if tab.filter.is_none() && !tab.log.is_indexing() {
+        sync_filter(tab);
+    }
+}
+
+/// Synchronizes one tab's filter with its quick settings, the active log's
+/// generation/Clear coordinate, indexing state and Pause state.
+pub(crate) fn sync_filter(tab: &mut Tab) {
+    let wanted = tab.config.quick_filter && !tab.config.quick_keyword.is_empty();
+    if !wanted {
+        if tab.filter.is_some() || tab.filter_error.is_some() {
             rebuild_filter(tab);
         }
+        return;
+    }
+    if let Some(filter) = &tab.filter {
+        filter.set_paused(tab.view.paused);
+        if !filter.matches_log(&tab.log) {
+            rebuild_filter(tab);
+            return;
+        }
+    }
+    if tab.filter.is_none() && !tab.log.is_indexing() {
+        rebuild_filter(tab);
     }
 }
 
@@ -194,7 +215,7 @@ pub(crate) fn repaint_delay(tabs: &[Tab]) -> Option<Duration> {
 /// Display row count of the view: the filter map length when a filter is
 /// active, otherwise the file's line count.
 pub(crate) fn display_row_count(log_line_count: usize, filter: Option<&FilterIndex>) -> usize {
-    filter.map_or(log_line_count, FilterIndex::len)
+    filter.map_or(log_line_count, |filter| filter.len_up_to(log_line_count))
 }
 
 /// Maps a display row to its 0-based file line (identity without a filter).
@@ -204,8 +225,26 @@ pub(crate) fn display_to_file(
     log_line_count: usize,
 ) -> Option<usize> {
     match filter {
-        Some(filter) => filter.display_to_file(display_row),
+        Some(filter) => filter
+            .display_to_file(display_row)
+            .filter(|&file_row| file_row < log_line_count),
         None => (display_row < log_line_count).then_some(display_row),
+    }
+}
+
+/// Maps a 0-based file line to its display row under the filter, or `None` when
+/// the line is filtered out or outside the current log.
+pub(crate) fn file_to_display(
+    filter: Option<&FilterIndex>,
+    file_line: usize,
+    log_line_count: usize,
+) -> Option<usize> {
+    if file_line >= log_line_count {
+        return None;
+    }
+    match filter {
+        Some(filter) => filter.file_to_display(file_line),
+        None => Some(file_line),
     }
 }
 
@@ -249,7 +288,8 @@ pub(crate) fn highlighted_line(
 mod tests {
     use super::*;
     use crate::config::KeywordRule;
-    use std::fs;
+    use std::fs::{self, OpenOptions};
+    use std::io::Write as _;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::Instant;
@@ -407,5 +447,126 @@ mod tests {
             ..ViewConfig::default()
         };
         assert!(start_filter(&log, &config).unwrap().is_none());
+    }
+
+    fn test_tab(log: crate::engine::LogFile, config: ViewConfig) -> Tab {
+        let generation = log.reload_generation();
+        let line_count = log.line_count();
+        Tab {
+            id: 1,
+            path: PathBuf::new(),
+            log,
+            watcher: None,
+            watch_generation: generation,
+            view: crate::ui::view::ViewState::new(),
+            find: crate::ui::find::FindState::default(),
+            highlighter: Highlighter::new(&config.keywords),
+            config,
+            unread: false,
+            warning: false,
+            filter: None,
+            filter_error: None,
+            activity: crate::highlight::ActivityTracker::new(generation, line_count),
+        }
+    }
+
+    fn wait_filter_idle(tab: &mut Tab) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while tab
+            .filter
+            .as_ref()
+            .is_some_and(|filter| filter.is_building())
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(Instant::now() < deadline, "filter did not finish building");
+        assert!(tab.filter.is_some(), "filter should be active");
+    }
+
+    #[test]
+    fn clear_rebuilds_filter_map_and_drops_stale_rows() {
+        let temp = TempLog::new("error old\ninfo old\n");
+        let config = ViewConfig {
+            quick_filter: true,
+            quick_keyword: "error".into(),
+            ..ViewConfig::default()
+        };
+        let mut tab = test_tab(temp.open(), config);
+        poll_filters(std::slice::from_mut(&mut tab));
+        wait_filter_idle(&mut tab);
+        assert_eq!(
+            display_row_count(tab.log.line_count(), tab.filter.as_ref()),
+            1
+        );
+
+        tab.log.clear();
+        poll_filters(std::slice::from_mut(&mut tab));
+        wait_filter_idle(&mut tab);
+        assert_eq!(tab.log.line_count(), 0);
+        assert_eq!(display_row_count(0, tab.filter.as_ref()), 0);
+
+        // A non-matching line appended after Clear must not appear at the old
+        // match's display row.
+        let mut file = OpenOptions::new().append(true).open(&temp.path).unwrap();
+        file.write_all(b"info new\n").unwrap();
+        file.flush().unwrap();
+        assert!(tab.log.poll());
+        trigger_filter(&tab);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while tab
+            .filter
+            .as_ref()
+            .is_none_or(|filter| filter.source_lines() != 1)
+        {
+            assert!(
+                Instant::now() < deadline,
+                "filter did not scan the line appended after Clear"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            display_row_count(tab.log.line_count(), tab.filter.as_ref()),
+            0
+        );
+    }
+
+    #[test]
+    fn paused_tab_filter_does_not_advance() {
+        let temp = TempLog::new("error one\n");
+        let config = ViewConfig {
+            quick_filter: true,
+            quick_keyword: "error".into(),
+            ..ViewConfig::default()
+        };
+        let mut tab = test_tab(temp.open(), config);
+        poll_filters(std::slice::from_mut(&mut tab));
+        wait_filter_idle(&mut tab);
+        assert_eq!(
+            display_row_count(tab.log.line_count(), tab.filter.as_ref()),
+            1
+        );
+
+        tab.view.paused = true;
+        poll_filters(std::slice::from_mut(&mut tab));
+        let mut file = OpenOptions::new().append(true).open(&temp.path).unwrap();
+        file.write_all(b"error two\n").unwrap();
+        file.flush().unwrap();
+        trigger_filter(&tab);
+        std::thread::sleep(Duration::from_millis(120));
+        assert_eq!(tab.filter.as_ref().unwrap().len(), 1);
+
+        tab.view.paused = false;
+        assert!(tab.log.poll());
+        poll_filters(std::slice::from_mut(&mut tab));
+        trigger_filter(&tab);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while display_row_count(tab.log.line_count(), tab.filter.as_ref()) != 2 {
+            assert!(
+                Instant::now() < deadline,
+                "filter did not resume after unpausing"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 }
