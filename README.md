@@ -27,6 +27,18 @@ cargo run --release --bin genlog -- append logs/big-1gb.log --rate 1000 --durati
 Set `QUACKTAIL_TIMING=1` to print timing traces to stderr: process start to
 first frame, open time, indexing completion, and per-frame UI work.
 
+### Settings and portable mode
+
+Settings live in `%LOCALAPPDATA%\QuackTail\quacktail.json` on Windows,
+`~/Library/Application Support/QuackTail/` on macOS and
+`$XDG_CONFIG_HOME/QuackTail/` (or `~/.config/QuackTail/`) elsewhere; logs go
+in the `logs/` subfolder there (corrupt settings are moved aside to
+`quacktail.json.bad`).
+
+Portable mode: put an empty file named `portable` (or a `quacktail.json`)
+next to `QuackTail.exe`. Settings, sessions and logs then live in that folder
+instead of `%LOCALAPPDATA%\QuackTail`.
+
 ### Keys and controls
 
 | Action | Shortcut / place |
