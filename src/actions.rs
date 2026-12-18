@@ -36,15 +36,17 @@ impl Shortcut {
 pub enum Menu {
     File,
     View,
+    Help,
 }
 
 impl Menu {
-    pub const ALL: [Menu; 2] = [Menu::File, Menu::View];
+    pub const ALL: [Menu; 3] = [Menu::File, Menu::View, Menu::Help];
 
     pub fn title(self) -> &'static str {
         match self {
             Menu::File => "File",
             Menu::View => "View",
+            Menu::Help => "Help",
         }
     }
 }
@@ -126,6 +128,7 @@ impl ActionRegistry {
                 match placement.menu {
                     Menu::File => 0,
                     Menu::View => 1,
+                    Menu::Help => 2,
                 },
                 placement.order,
             ),

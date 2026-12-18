@@ -13,6 +13,7 @@
 //! Cross-lane state is limited to the fields on [`UiState`]; each module's
 //! private state lives with its widgets (`Tab`, `ViewState`, `FindState`).
 
+pub mod about;
 pub mod find;
 pub mod menu;
 pub mod status;
@@ -171,6 +172,7 @@ impl UiState {
 
         let mut actions = ActionRegistry::new();
         menu::register(&mut actions);
+        about::register(&mut actions);
         tabs::register(&mut actions);
         view::register(&mut actions);
         find::register(&mut actions);
@@ -424,6 +426,7 @@ impl UiState {
         if self.show_highlight_editor {
             view::highlight_window(self, &ctx);
         }
+        about::window(&ctx);
 
         if let Some(timing) = self.timing.as_mut() {
             timing.record(frame_started.elapsed());
