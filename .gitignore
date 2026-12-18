@@ -2,3 +2,4 @@
 /logs
 *.png
 !docs/**/*.png
+!assets/**/*.png

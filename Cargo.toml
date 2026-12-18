@@ -5,6 +5,7 @@ edition = "2021"
 rust-version = "1.95"
 description = "QuackTail prototype: log tail viewer in Rust + egui"
 publish = false
+build = "build.rs"
 
 [dependencies]
 eframe = { version = "0.36", default-features = false, features = [
@@ -20,6 +21,9 @@ memchr = "2"
 regex = "1"
 rfd = "0.18"
 same-file = "1"
+
+[build-dependencies]
+embed-resource = "3"
 
 [profile.release]
 strip = "debuginfo"
