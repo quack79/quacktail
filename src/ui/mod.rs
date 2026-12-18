@@ -178,6 +178,7 @@ impl UiState {
         find::register(&mut actions);
         toolbar::register(&mut actions);
         status::register(&mut actions);
+        crate::platform::update::register(&mut actions);
         actions.sort_menus();
 
         Self {
@@ -427,6 +428,7 @@ impl UiState {
             view::highlight_window(self, &ctx);
         }
         about::window(&ctx);
+        crate::platform::update::window(&ctx);
 
         if let Some(timing) = self.timing.as_mut() {
             timing.record(frame_started.elapsed());
