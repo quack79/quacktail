@@ -344,14 +344,14 @@ impl QuacktailApp {
         if self.open_dialog.is_some() {
             return;
         }
-        // Create the dialog future on the UI thread (required for the macOS modal);
-        // only polling and awaiting it happens on the worker thread.
-        let dialog = rfd::AsyncFileDialog::new().pick_file();
         let (sender, receiver) = mpsc::channel();
         let repaint_ctx = ctx.clone();
         let spawned = std::thread::Builder::new()
             .name("quacktail-open-dialog".to_owned())
             .spawn(move || {
+                // Build and await the dialog entirely on the worker thread so the
+                // UI thread never waits on native dialog creation or execution.
+                let dialog = rfd::AsyncFileDialog::new().pick_file();
                 let chosen = pollster::block_on(dialog);
                 let path = chosen.as_ref().map(|handle| handle.path().to_path_buf());
                 drop(chosen);
