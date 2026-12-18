@@ -1061,10 +1061,7 @@ mod win {
 
         pub(super) fn accept(&mut self) -> io::Result<Stream> {
             let Some(pending) = self.pending.take() else {
-                return Err(io::Error::new(
-                    io::ErrorKind::Other,
-                    "listener has no pending pipe instance",
-                ));
+                return Err(io::Error::other("listener has no pending pipe instance"));
             };
             if let Err(error) = connect_named_pipe(pending.0) {
                 // Hold the old instance while creating its replacement so the
