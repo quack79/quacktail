@@ -4,9 +4,8 @@
 
 use std::ffi::OsString;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
-use crate::config::SessionConfig;
 use crate::ui::UiState;
 
 /// File extension (case-insensitive) identifying saved sessions.
@@ -97,82 +96,18 @@ pub fn launch_arg_from_path(path: PathBuf) -> LaunchArg {
 }
 
 /// Opens each parsed launch argument in order: log files and wildcard
-/// patterns as tabs and `.qtsession` files as sessions.
+/// patterns as tabs and `.qtsession` files through the shared session loader
+/// (full saved view settings, layout, always-on-top and selected tab).
 pub fn open_launch_args(state: &mut UiState, args: impl IntoIterator<Item = LaunchArg>) {
     for arg in args {
         match arg {
             LaunchArg::File(path) | LaunchArg::Wildcard(path) => {
                 state.open_files(std::iter::once(path));
             }
-            LaunchArg::Session(path) => load_session(state, &path),
-        }
-    }
-}
-
-fn load_session(state: &mut UiState, session_path: &Path) {
-    let text = match std::fs::read_to_string(session_path) {
-        Ok(text) => text,
-        Err(error) => {
-            let message = format!("Could not open session {}: {error}", session_path.display());
-            crate::platform::logging::error(&message);
-            state.open_error = Some(message);
-            return;
-        }
-    };
-    let session: SessionConfig = match serde_json::from_str(&text) {
-        Ok(session) => session,
-        Err(error) => {
-            let message = format!(
-                "Could not parse session {}: {error}",
-                session_path.display()
-            );
-            crate::platform::logging::error(&message);
-            state.open_error = Some(message);
-            return;
-        }
-    };
-    let base = session_path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let mut view_tabs = Vec::with_capacity(session.views.len());
-    let mut failures = Vec::new();
-    for view in &session.views {
-        let path = if view.path.is_absolute() {
-            view.path.clone()
-        } else {
-            base.join(&view.path)
-        };
-        let before = state.tabs.len();
-        state.open_path(path.clone());
-        let existing = state.tabs.iter().position(|tab| tab.path == path);
-        let index = existing.or_else(|| (state.tabs.len() > before).then(|| state.tabs.len() - 1));
-        match index {
-            Some(index) => view_tabs.push(Some(index)),
-            None => {
-                if let Some(error) = &state.open_error {
-                    failures.push(error.clone());
-                }
-                view_tabs.push(None);
+            LaunchArg::Session(path) => {
+                crate::session::open_session_paths(state, std::slice::from_ref(&path));
             }
         }
-    }
-    let selected = view_tabs
-        .get(session.selected_tab)
-        .copied()
-        .flatten()
-        .or_else(|| view_tabs.iter().find_map(|index| *index));
-    if let Some(index) = selected {
-        state.active = Some(index);
-    }
-    if !failures.is_empty() {
-        let message = format!(
-            "Session {}: {}",
-            session_path.display(),
-            failures.join("; ")
-        );
-        crate::platform::logging::error(&message);
-        state.open_error = Some(message);
     }
 }
 
@@ -250,6 +185,31 @@ pub fn write_console_output(text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{AppSettings, LayoutMode, ViewConfig};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new() -> Self {
+            let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir()
+                .join(format!("quacktail-cli-test-{}-{id}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self { path }
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
 
     fn args(items: &[&str]) -> Vec<OsString> {
         items.iter().map(OsString::from).collect()
@@ -316,5 +276,53 @@ mod tests {
             launch_arg_from_path(PathBuf::from("s.QTSESSION")),
             LaunchArg::Session(PathBuf::from("s.QTSESSION"))
         );
+    }
+
+    fn assert_full_session_restored(state: &UiState, view: &ViewConfig) {
+        assert!(state.open_error.is_none(), "{:?}", state.open_error);
+        assert_eq!(state.tabs.len(), 1);
+        assert_eq!(state.active, Some(0));
+        assert_eq!(state.layout, LayoutMode::TileVertical);
+        assert!(state.always_on_top);
+        let tab = &state.tabs[0];
+        assert_eq!(tab.config.title.as_deref(), Some("CLI title"));
+        assert_eq!(tab.config.font, view.font);
+        assert_eq!(tab.config.quick_keyword, "timeout");
+        assert!(tab.config.quick_filter);
+        assert!(tab.config.quick_highlight);
+    }
+
+    #[test]
+    fn launch_sessions_restore_full_saved_view_settings() {
+        let dir = TempDir::new();
+        let log = dir.path.join("app.log");
+        std::fs::write(&log, "hello\n").unwrap();
+        let mut view = ViewConfig::new(&log);
+        view.title = Some("CLI title".into());
+        view.font.size = 22.0;
+        view.quick_keyword = "timeout".into();
+        view.quick_filter = true;
+        view.quick_highlight = true;
+        let session = crate::config::SessionConfig {
+            views: vec![view.clone()],
+            selected_tab: 0,
+            layout: LayoutMode::TileVertical,
+            always_on_top: true,
+        };
+        let file = dir.path.join("saved.qtsession");
+        crate::session::save_session_file(&file, &session).unwrap();
+
+        let Command::Run(args) = parse_args([OsString::from(file.to_string_lossy().into_owned())])
+        else {
+            panic!("session path must produce a Run command");
+        };
+        assert!(matches!(args.as_slice(), [LaunchArg::Session(_)]));
+        let mut state = crate::ui::test_state(AppSettings::default(), None);
+        open_launch_args(&mut state, args);
+        assert_full_session_restored(&state, &view);
+
+        let mut forwarded = crate::ui::test_state(AppSettings::default(), None);
+        open_launch_args(&mut forwarded, [launch_arg_from_path(file)]);
+        assert_full_session_restored(&forwarded, &view);
     }
 }
