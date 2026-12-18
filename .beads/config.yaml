@@ -73,3 +73,5 @@
 
 sync:
     remote: "git+https://github.com/quack79/quacktail-rs.git"
+export:
+    auto: true
