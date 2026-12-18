@@ -62,8 +62,9 @@ first frame, open time, indexing completion, and per-frame UI work.
   200 ms batch coalescing, per-row galley caching and low-frequency fallback
   polling.
 - **Windows shell** (`src/main.rs`, `build.rs`, `assets/`): release builds use
-  the Windows GUI subsystem (no console window), embed `assets/quacktail.ico`
-  in the executable and set the eframe window icon.
+  the Windows GUI subsystem (no console window), embed `assets/icon/QuackTail.ico`
+  plus a VERSIONINFO resource (generated in `build.rs` from `Cargo.toml`) in the
+  executable and set the eframe window icon from the 256 px PNG.
 - **Bench tool** (`src/bin/genlog.rs`): deterministic log generator (`gen
   --lines` / `--size`, optional `--gzip`) and real-time appender (`append
   --rate --duration`).
@@ -117,9 +118,10 @@ flags other than the file paths.
   rows laid out by `ScrollArea::show_rows` get a `Label` AccessKit node (with
   `Line N: text`), so the full multi-million-row log is never exposed. Tab close
   buttons get descriptive labels. `#![cfg_attr(not(debug_assertions),
-  windows_subsystem = "windows")]` hides the release console; `build.rs` embeds
-  `assets/quacktail.rc`/`quacktail.ico` via `embed-resource` (no-op off
-  Windows), and `main.rs` loads the 256 px PNG as the window icon.
+  windows_subsystem = "windows")]` hides the release console; `build.rs`
+  generates and embeds the icon/VERSIONINFO resource via `embed-resource`
+  (no-op off Windows), and `main.rs` loads `assets/icon/quacktail-256.png` as
+  the window icon.
   `rust-version = "1.95"` matches eframe 0.36's declared MSRV.
 - **Encodings**: UTF-8 BOM, UTF-16 LE/BE BOM, strict-UTF-8 sample detection, and
   Windows-1252 fallback; CRLF is stripped. UTF-8 line offsets are byte offsets;
@@ -194,8 +196,8 @@ src/engine/watch.rs notify watcher with batching, tests
 src/highlight.rs    keyword rules, tests
 src/search.rs       find forward/backward, background SearchJob, jump-to-line parsing, tests
 src/bin/genlog.rs   log generator and real-time appender
-build.rs            Windows icon resource embedding (no-op elsewhere)
-assets/             QuackTail.ico, quacktail-256.png, quacktail.rc
+build.rs            Windows icon + VERSIONINFO resource embedding (no-op elsewhere)
+assets/icon/        QuackTail.ico (16-256 px), quacktail-16..256.png
 ```
 
 Checks: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,

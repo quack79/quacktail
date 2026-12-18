@@ -8,7 +8,7 @@ use quacktail::app;
 
 /// RGBA window icon decoded from the bundled 256×256 PNG at compile time.
 fn window_icon() -> egui::IconData {
-    match eframe::icon_data::from_png_bytes(include_bytes!("../assets/quacktail-256.png")) {
+    match eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon/quacktail-256.png")) {
         Ok(icon) => icon,
         Err(err) => {
             eprintln!("warning: could not decode window icon: {err}");
