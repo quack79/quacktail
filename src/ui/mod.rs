@@ -17,6 +17,7 @@ pub mod about;
 pub mod find;
 pub mod highlight_dialog;
 pub mod menu;
+pub mod quickbar;
 pub mod status;
 pub mod tabs;
 pub mod toolbar;
@@ -258,6 +259,7 @@ impl UiState {
                 continue;
             }
             if tab.log.poll() {
+                quickbar::trigger_filter(tab);
                 // Re-arm the watcher after rotation/truncation reload: on macOS the
                 // kqueue file watch follows the old inode until replaced.
                 let generation = tab.log.reload_generation();
@@ -297,6 +299,10 @@ impl UiState {
             }
         }
         find::poll_search_jobs(&mut self.tabs);
+        quickbar::poll_filters(&mut self.tabs);
+        if let Some(delay) = quickbar::repaint_delay(&self.tabs) {
+            ctx.request_repaint_after(delay);
+        }
         // Repaint quickly while a background search reports progress.
         if self.tabs.iter().any(|tab| tab.find.search.job.is_some()) {
             ctx.request_repaint_after(find::SEARCH_REPAINT_INTERVAL);
@@ -396,6 +402,11 @@ impl UiState {
         egui::Panel::top("quacktail_tabs").show(ui, |ui| {
             tabs::tab_bar_ui(ui, self);
         });
+        if self.active_tab().is_some() {
+            egui::Panel::top("quacktail_quickbar").show(ui, |ui| {
+                quickbar::toolbar_ui(ui, self);
+            });
+        }
 
         if self.active_tab().is_some_and(|tab| tab.find.search.open) {
             egui::Panel::top("quacktail_find_bar").show(ui, |ui| {

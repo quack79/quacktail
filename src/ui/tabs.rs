@@ -13,6 +13,7 @@ use crate::actions::{Action, ActionId, ActionRegistry, Menu, MenuPlacement, Shor
 use crate::config::{ViewConfig, ViewDefaults};
 use crate::engine::watch::LogWatcher;
 use crate::engine::LogFile;
+use crate::filter::FilterIndex;
 use crate::highlight::Highlighter;
 use crate::ui::find::FindState;
 use crate::ui::view::ViewState;
@@ -56,6 +57,10 @@ pub struct Tab {
     pub(crate) config: ViewConfig,
     /// Compiled highlighting rules for this view (rebuilt on rule edits).
     pub(crate) highlighter: Highlighter,
+    /// Background filtered line index for the quick keyword bar.
+    pub(crate) filter: Option<FilterIndex>,
+    /// Last quick-filter start error (for example while the file indexes).
+    pub(crate) filter_error: Option<String>,
 }
 
 impl Tab {
@@ -78,6 +83,8 @@ impl Tab {
             find: FindState::default(),
             config,
             highlighter,
+            filter: None,
+            filter_error: None,
         }
     }
 

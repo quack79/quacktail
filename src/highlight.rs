@@ -302,6 +302,47 @@ impl Highlighter {
     }
 }
 
+/// Spans of every non-overlapping occurrence of `keyword` in `line`, merged
+/// when adjacent, with the given colours. Empty keyword yields no spans.
+pub fn keyword_spans(
+    line: &str,
+    keyword: &str,
+    case_sensitive: bool,
+    text_color: Option<Rgb>,
+    background: Option<Rgb>,
+) -> Vec<Span> {
+    if keyword.is_empty() {
+        return Vec::new();
+    }
+    let Ok(regex) = compile_text_regex(keyword, case_sensitive) else {
+        return Vec::new();
+    };
+    let mut spans = Vec::new();
+    for found in regex.find_iter(line) {
+        push_span(
+            &mut spans,
+            Span {
+                range: found.range(),
+                text_color,
+                background,
+            },
+        );
+    }
+    spans
+}
+
+/// Whether `line` contains `text` (optionally case-sensitive).
+pub fn contains_keyword(line: &str, text: &str, case_sensitive: bool) -> bool {
+    if text.is_empty() {
+        return false;
+    }
+    if case_sensitive {
+        line.contains(text)
+    } else {
+        line.to_lowercase().contains(&text.to_lowercase())
+    }
+}
+
 /// Appends `span`, merging it with the previous span when they touch or
 /// overlap and share the same colours.
 fn push_span(spans: &mut Vec<Span>, span: Span) {

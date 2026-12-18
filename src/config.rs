@@ -229,6 +229,12 @@ pub struct ViewConfig {
     pub intervals: ViewIntervals,
     pub keywords: Vec<KeywordRule>,
     pub bookmarks: BookmarkColors,
+    /// Quick keyword bar state (C# `TailFileConfig` quick keyword fields).
+    pub quick_keyword: String,
+    pub quick_highlight: bool,
+    pub quick_highlight_color: Option<HexColor>,
+    pub quick_filter: bool,
+    pub quick_inverse: bool,
 }
 
 impl ViewConfig {
@@ -251,6 +257,11 @@ impl ViewConfig {
             intervals: defaults.intervals,
             keywords: defaults.keywords.clone(),
             bookmarks: defaults.bookmarks.clone(),
+            quick_keyword: String::new(),
+            quick_highlight: false,
+            quick_highlight_color: None,
+            quick_filter: false,
+            quick_inverse: false,
         }
     }
 
@@ -263,6 +274,13 @@ impl ViewConfig {
             keywords: self.keywords.clone(),
             bookmarks: self.bookmarks.clone(),
         }
+    }
+
+    /// Quick highlight colour as RGB, defaulting to yellow (C# default).
+    pub fn quick_highlight_rgb(&self) -> [u8; 3] {
+        self.quick_highlight_color
+            .map(HexColor::rgb)
+            .unwrap_or([255, 255, 0])
     }
 }
 

@@ -10,6 +10,7 @@ use eframe::egui::{
 };
 
 use crate::actions::{Action, ActionId, ActionRegistry, Menu, MenuPlacement, Shortcut};
+use crate::ui::quickbar;
 use crate::ui::tabs::Tab;
 use crate::ui::{Theme, UiState};
 
@@ -137,8 +138,10 @@ struct RowMeta {
 
 struct CachedRow {
     line: String,
+    file_row: usize,
     /// Line number (gutter colour) and truncated log text in one laid-out galley.
     galley: Arc<Galley>,
+    style: crate::highlight::LineStyle,
 }
 
 #[derive(Default)]
@@ -221,6 +224,8 @@ pub(crate) fn central_ui(ui: &mut Ui, state: &mut UiState) {
         log,
         view,
         highlighter,
+        config,
+        filter,
         ..
     } = tab;
     let ViewState {
@@ -232,9 +237,14 @@ pub(crate) fn central_ui(ui: &mut Ui, state: &mut UiState) {
         row_cache,
     } = view;
 
-    let line_count = log.line_count();
+    let file_line_count = log.line_count();
+    let line_count = quickbar::display_row_count(file_line_count, filter.as_ref());
     let show_line_numbers = !log.is_indexing();
-    let hit_row = highlight_row.filter(|&row| row < line_count);
+    let hit_row = if filter.is_some() {
+        None
+    } else {
+        highlight_row.filter(|&row| row < file_line_count)
+    };
     let following = *follow;
 
     // Use the current frame's available height, so panel changes (find bar, goto
@@ -267,7 +277,7 @@ pub(crate) fn central_ui(ui: &mut Ui, state: &mut UiState) {
     let font_id = FontId::monospace(FONT_SIZE);
     let char_width = ui.ctx().fonts_mut(|fonts| fonts.glyph_width(&font_id, '0'));
     let char_width = if char_width > 0.5 { char_width } else { 7.5 };
-    let digits = line_count.max(1).to_string().len();
+    let digits = file_line_count.max(1).to_string().len();
     let gutter_width = (digits as f32 * char_width + 16.0).max(44.0);
     // Width of the number + one space prefix when numbers are drawn in the
     // same monospace galley as the line text.
@@ -297,7 +307,22 @@ pub(crate) fn central_ui(ui: &mut Ui, state: &mut UiState) {
                 area = area.vertical_scroll_offset(offset);
             }
             area.show_rows(ui, ROW_HEIGHT, line_count, |ui, row_range| {
-                let lines = log.lines(row_range.start, row_range.len());
+                let lines: Vec<(usize, String)> = if let Some(filter) = filter.as_ref() {
+                    row_range
+                        .clone()
+                        .filter_map(|row| {
+                            let file_row =
+                                quickbar::display_to_file(Some(filter), row, file_line_count)?;
+                            log.line(file_row).map(|line| (file_row, line))
+                        })
+                        .collect()
+                } else {
+                    log.lines(row_range.start, row_range.len())
+                        .into_iter()
+                        .enumerate()
+                        .map(|(offset, line)| (row_range.start + offset, line))
+                        .collect()
+                };
                 let content_width = ui.available_width();
                 let text_width = (content_width - gutter_width).max(0.0);
                 let max_chars = (text_width / char_width).floor() as usize;
@@ -311,23 +336,23 @@ pub(crate) fn central_ui(ui: &mut Ui, state: &mut UiState) {
                 };
                 row_cache.prepare(meta, row_range.clone(), frame, &font_canary);
 
-                for (offset, line) in lines.into_iter().enumerate() {
+                for (offset, (file_row, line)) in lines.into_iter().enumerate() {
                     let row = row_range.start + offset;
                     let (rect, response) = ui
                         .allocate_exact_size(Vec2::new(content_width, ROW_HEIGHT), Sense::hover());
                     let cache_hit = row_cache
                         .rows
                         .get(&row)
-                        .is_some_and(|cached| cached.line == line);
+                        .is_some_and(|cached| cached.line == line && cached.file_row == file_row);
                     if !cache_hit {
-                        let color = highlighter
-                            .color_for(&line)
-                            .map_or(default_text_color, |rgb| {
-                                Color32::from_rgb(rgb[0], rgb[1], rgb[2])
-                            });
+                        let highlighted = quickbar::highlighted_line(config, highlighter, &line);
+                        let color = highlighted
+                            .style
+                            .text_color
+                            .map_or(default_text_color, rgb_color);
                         let mut job = egui::text::LayoutJob::default();
                         if show_line_numbers {
-                            let number = format!("{:>width$} ", row + 1, width = digits);
+                            let number = format!("{:>width$} ", file_row + 1, width = digits);
                             job.append(
                                 &number,
                                 0.0,
@@ -339,17 +364,59 @@ pub(crate) fn central_ui(ui: &mut Ui, state: &mut UiState) {
                             );
                         }
                         let shown = truncate_to_chars(&line, max_chars);
-                        job.append(
-                            shown,
-                            0.0,
-                            egui::TextFormat {
-                                font_id: font_id.clone(),
-                                color,
-                                ..Default::default()
+                        let mut cursor = 0usize;
+                        for span in &highlighted.spans {
+                            let start = span.range.start.min(shown.len()).max(cursor);
+                            let end = span.range.end.min(shown.len());
+                            if start >= end {
+                                continue;
+                            }
+                            if start > cursor {
+                                job.append(
+                                    &shown[cursor..start],
+                                    0.0,
+                                    egui::TextFormat {
+                                        font_id: font_id.clone(),
+                                        color,
+                                        ..Default::default()
+                                    },
+                                );
+                            }
+                            job.append(
+                                &shown[start..end],
+                                0.0,
+                                egui::TextFormat {
+                                    font_id: font_id.clone(),
+                                    color: span.text_color.map_or(color, rgb_color),
+                                    background: span
+                                        .background
+                                        .map_or(Color32::TRANSPARENT, rgb_color),
+                                    ..Default::default()
+                                },
+                            );
+                            cursor = end;
+                        }
+                        if cursor < shown.len() {
+                            job.append(
+                                &shown[cursor..],
+                                0.0,
+                                egui::TextFormat {
+                                    font_id: font_id.clone(),
+                                    color,
+                                    ..Default::default()
+                                },
+                            );
+                        }
+                        let galley = ui.ctx().fonts_mut(|fonts| fonts.layout_job(job));
+                        row_cache.rows.insert(
+                            row,
+                            CachedRow {
+                                line,
+                                file_row,
+                                galley,
+                                style: highlighted.style,
                             },
                         );
-                        let galley = ui.ctx().fonts_mut(|fonts| fonts.layout_job(job));
-                        row_cache.rows.insert(row, CachedRow { line, galley });
                     }
                     let cached = row_cache
                         .rows
@@ -361,7 +428,7 @@ pub(crate) fn central_ui(ui: &mut Ui, state: &mut UiState) {
                         let label = if show_line_numbers {
                             format!(
                                 "Line {}: {}",
-                                crate::ui::format_thousands(row + 1),
+                                crate::ui::format_thousands(file_row + 1),
                                 cached.line
                             )
                         } else {
@@ -371,6 +438,15 @@ pub(crate) fn central_ui(ui: &mut Ui, state: &mut UiState) {
                     });
                     if hit_row == Some(row) {
                         ui.painter().rect_filled(rect, 0.0, hit_background);
+                    }
+                    if let Some(background) = cached.style.background {
+                        ui.painter().rect_filled(rect, 0.0, rgb_color(background));
+                    }
+                    if let Some(marker) = cached.style.marker {
+                        let marker_rect =
+                            egui::Rect::from_min_size(rect.left_top(), Vec2::new(4.0, ROW_HEIGHT));
+                        ui.painter()
+                            .rect_filled(marker_rect, 0.0, rgb_color(marker));
                     }
 
                     let row_painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
@@ -388,10 +464,21 @@ pub(crate) fn central_ui(ui: &mut Ui, state: &mut UiState) {
         .inner;
 
     if line_count == 0 {
+        let message = if let Some(filter) = filter.as_ref() {
+            if filter.is_building() {
+                format!("Filtering… {:.0}%", filter.progress() * 100.0)
+            } else if filter.error().is_some() {
+                "Filter error".to_string()
+            } else {
+                "No matching lines".to_string()
+            }
+        } else {
+            "Empty file".to_string()
+        };
         ui.painter().text(
             scroll_output.inner_rect.center(),
             Align2::CENTER_CENTER,
-            "Empty file",
+            message,
             font_id,
             gutter_color,
         );
@@ -428,6 +515,10 @@ fn truncate_to_chars(line: &str, max_chars: usize) -> &str {
         Some((byte_index, _)) => &line[..byte_index],
         None => line,
     }
+}
+
+fn rgb_color(rgb: [u8; 3]) -> Color32 {
+    Color32::from_rgb(rgb[0], rgb[1], rgb[2])
 }
 
 fn hit_row_color(dark_mode: bool) -> Color32 {
