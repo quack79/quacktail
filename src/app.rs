@@ -289,7 +289,15 @@ impl QuacktailApp {
                         {
                             activate = Some(index);
                         }
-                        if ui.small_button("x").on_hover_text("Close tab").clicked() {
+                        let close_response = ui.small_button("x").on_hover_text("Close tab");
+                        close_response.widget_info(|| {
+                            egui::WidgetInfo::labeled(
+                                egui::WidgetType::Button,
+                                true,
+                                format!("Close {}", tab.display_name()),
+                            )
+                        });
+                        if close_response.clicked() {
                             close = Some(index);
                         }
                     }
@@ -685,10 +693,20 @@ impl QuacktailApp {
 
                     for (offset, line) in lines.iter().enumerate() {
                         let row = row_range.start + offset;
-                        let (rect, _response) = ui.allocate_exact_size(
+                        let (rect, response) = ui.allocate_exact_size(
                             Vec2::new(content_width, ROW_HEIGHT),
                             Sense::hover(),
                         );
+                        // Only rows laid out by show_rows (the visible window) get an
+                        // AccessKit node: the full 10M-row log is never exposed.
+                        response.widget_info(|| {
+                            let label = if show_line_numbers {
+                                format!("Line {}: {}", format_thousands(row + 1), line)
+                            } else {
+                                line.clone()
+                            };
+                            egui::WidgetInfo::labeled(egui::WidgetType::Label, true, label)
+                        });
                         if hit_row == Some(row) {
                             ui.painter().rect_filled(rect, 0.0, hit_background);
                         }

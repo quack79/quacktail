@@ -9,6 +9,7 @@ build = "build.rs"
 
 [dependencies]
 eframe = { version = "0.36", default-features = false, features = [
+    "accesskit",
     "default_fonts",
     "glow",
     "persistence",
