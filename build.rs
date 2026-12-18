@@ -14,9 +14,27 @@ const LEGAL_COPYRIGHT: &str = "Copyright (c) 2015-2026 Rolf Kristensen (SnakeTai
 const ORIGINAL_FILENAME: &str = "QuackTail.exe";
 
 fn main() {
-    println!("cargo:rerun-if-changed=assets/quacktail.rc");
-    println!("cargo:rerun-if-changed=assets/quacktail.ico");
-    embed_resource::compile("assets/quacktail.rc", embed_resource::NONE)
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=assets/icon/QuackTail.ico");
+    println!("cargo:rerun-if-env-changed=CARGO_PKG_VERSION");
+
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
+
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
+    let version = env::var("CARGO_PKG_VERSION").expect("CARGO_PKG_VERSION");
+    let icon = manifest_dir
+        .join("assets")
+        .join("icon")
+        .join("QuackTail.ico");
+
+    let rc_path = out_dir.join("quacktail.rc");
+    fs::write(&rc_path, render_rc(&icon, &version))
+        .expect("failed to write Windows resource script");
+
+    embed_resource::compile_for(&rc_path, ["QuackTail"], embed_resource::NONE)
         .manifest_optional()
         .expect("failed to embed Windows resources");
 }
