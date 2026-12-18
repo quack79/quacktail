@@ -8,6 +8,10 @@
 //! - Empty query text never matches.
 
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::Arc;
+use std::thread::JoinHandle;
 
 use crate::engine::LogFile;
 
@@ -156,6 +160,296 @@ fn scan_backward(log: &mut LogFile, matcher: &LineMatcher, start: usize) -> Opti
     None
 }
 
+/// Result of a completed background search. `wrapped` is true when the hit came
+/// from the wrap-around scan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SearchOutcome {
+    pub hit: Option<usize>,
+    pub wrapped: bool,
+}
+
+/// A search running on a worker thread with cancellation and progress.
+///
+/// `Drop` cancels the worker and joins it, so dropping the job lets the worker
+/// finish at most the chunk it is currently reading.
+pub struct SearchJob {
+    cancel: Arc<AtomicBool>,
+    progress: Arc<AtomicU64>,
+    total_lines: usize,
+    receiver: Receiver<SearchOutcome>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl SearchJob {
+    /// Starts searching a snapshot reader for `log`. The scan starts after the
+    /// current hit (or at the edge of the file when there is none) and wraps once
+    /// if the primary scan misses, matching the UI's find-next semantics.
+    pub fn start(
+        log: &LogFile,
+        query: SearchQuery,
+        current: Option<usize>,
+        line_count: usize,
+        direction: SearchDirection,
+    ) -> Result<SearchJob, String> {
+        let mut reader = log.clone_for_search()?;
+        let matcher = LineMatcher::new(&query);
+        let current = current.filter(|&hit| hit < line_count);
+        let (start, wrapping) = match direction {
+            SearchDirection::Forward => match current {
+                Some(hit) if hit + 1 < line_count => (hit + 1, false),
+                Some(_) => (0, true),
+                None => (0, false),
+            },
+            SearchDirection::Backward => match current {
+                Some(hit) if hit > 0 => (hit - 1, false),
+                Some(_) => (line_count.saturating_sub(1), true),
+                None => (line_count.saturating_sub(1), false),
+            },
+        };
+        let wrap_possible = current.is_some() && !wrapping && line_count > 0;
+        let primary_lines = match direction {
+            SearchDirection::Forward => line_count.saturating_sub(start),
+            SearchDirection::Backward => start.saturating_add(1).min(line_count),
+        };
+        let total_lines = primary_lines + if wrap_possible { line_count } else { 0 };
+
+        let spec = SearchSpec {
+            start,
+            line_count,
+            direction,
+            current,
+            wrapping,
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let progress = Arc::new(AtomicU64::new(0));
+        let thread_cancel = Arc::clone(&cancel);
+        let thread_progress = Arc::clone(&progress);
+        let (sender, receiver) = mpsc::channel::<SearchOutcome>();
+
+        let worker = std::thread::Builder::new()
+            .name("quacktail-search".to_owned())
+            .spawn(move || {
+                let outcome = match matcher {
+                    Some(matcher) if spec.line_count > 0 => run_search(
+                        &mut reader,
+                        &matcher,
+                        &spec,
+                        &thread_cancel,
+                        &thread_progress,
+                    ),
+                    _ => SearchOutcome {
+                        hit: None,
+                        wrapped: false,
+                    },
+                };
+                thread_progress.store(total_lines as u64, Ordering::Relaxed);
+                let _ = sender.send(outcome);
+            })
+            .map_err(|err| format!("spawn search worker failed: {err}"))?;
+
+        Ok(SearchJob {
+            cancel,
+            progress,
+            total_lines,
+            receiver,
+            worker: Some(worker),
+        })
+    }
+
+    /// Progress in `0.0..=1.0`. Monotonic while running and `1.0` once finished.
+    pub fn progress(&self) -> f32 {
+        if self.total_lines == 0 {
+            return 1.0;
+        }
+        let scanned = self.progress.load(Ordering::Relaxed) as f32;
+        (scanned / self.total_lines as f32).clamp(0.0, 1.0)
+    }
+
+    /// Returns the outcome if the worker has finished, without blocking.
+    pub fn try_finish(&mut self) -> Option<SearchOutcome> {
+        match self.receiver.try_recv() {
+            Ok(outcome) => {
+                self.progress
+                    .store(self.total_lines as u64, Ordering::Relaxed);
+                self.join_worker();
+                Some(outcome)
+            }
+            Err(TryRecvError::Empty) => None,
+            Err(TryRecvError::Disconnected) => {
+                self.progress
+                    .store(self.total_lines as u64, Ordering::Relaxed);
+                self.join_worker();
+                Some(SearchOutcome {
+                    hit: None,
+                    wrapped: false,
+                })
+            }
+        }
+    }
+
+    /// Asks the worker to stop at the next chunk boundary.
+    pub fn cancel(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+
+    fn join_worker(&mut self) {
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+impl Drop for SearchJob {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+        self.join_worker();
+    }
+}
+
+struct SearchSpec {
+    start: usize,
+    line_count: usize,
+    direction: SearchDirection,
+    current: Option<usize>,
+    wrapping: bool,
+}
+
+fn run_search(
+    reader: &mut LogFile,
+    matcher: &LineMatcher,
+    spec: &SearchSpec,
+    cancel: &AtomicBool,
+    progress: &AtomicU64,
+) -> SearchOutcome {
+    let SearchSpec {
+        start,
+        line_count,
+        direction,
+        current,
+        wrapping,
+    } = *spec;
+    if cancel.load(Ordering::Relaxed) {
+        return SearchOutcome {
+            hit: None,
+            wrapped: false,
+        };
+    }
+    let primary = match direction {
+        SearchDirection::Forward => {
+            scan_forward_job(reader, matcher, start, line_count, cancel, progress)
+        }
+        SearchDirection::Backward => scan_backward_job(reader, matcher, start, cancel, progress),
+    };
+    let primary_hit = match primary {
+        Ok(hit) => hit,
+        Err(()) => {
+            return SearchOutcome {
+                hit: None,
+                wrapped: false,
+            }
+        }
+    };
+    let mut wrapped = wrapping;
+    let hit = match primary_hit {
+        Some(hit) => Some(hit),
+        None => {
+            if current.is_some() && !wrapping && line_count > 0 {
+                if cancel.load(Ordering::Relaxed) {
+                    return SearchOutcome {
+                        hit: None,
+                        wrapped: false,
+                    };
+                }
+                wrapped = true;
+                let wrap_start = match direction {
+                    SearchDirection::Forward => 0,
+                    SearchDirection::Backward => line_count - 1,
+                };
+                let scan = match direction {
+                    SearchDirection::Forward => {
+                        scan_forward_job(reader, matcher, wrap_start, line_count, cancel, progress)
+                    }
+                    SearchDirection::Backward => {
+                        scan_backward_job(reader, matcher, wrap_start, cancel, progress)
+                    }
+                };
+                match scan {
+                    Ok(hit) => hit,
+                    Err(()) => {
+                        return SearchOutcome {
+                            hit: None,
+                            wrapped: false,
+                        }
+                    }
+                }
+            } else {
+                None
+            }
+        }
+    };
+    SearchOutcome {
+        hit,
+        wrapped: hit.is_some() && wrapped,
+    }
+}
+
+fn scan_forward_job(
+    log: &mut LogFile,
+    matcher: &LineMatcher,
+    start: usize,
+    line_count: usize,
+    cancel: &AtomicBool,
+    progress: &AtomicU64,
+) -> Result<Option<usize>, ()> {
+    let mut pos = start;
+    while pos < line_count {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(());
+        }
+        let count = (line_count - pos).min(SCAN_WINDOW);
+        let lines = log.lines(pos, count);
+        if lines.is_empty() {
+            break;
+        }
+        for (offset, line) in lines.iter().enumerate() {
+            if matcher.matches(line) {
+                return Ok(Some(pos + offset));
+            }
+        }
+        pos += lines.len();
+        progress.fetch_add(lines.len() as u64, Ordering::Relaxed);
+    }
+    Ok(None)
+}
+
+fn scan_backward_job(
+    log: &mut LogFile,
+    matcher: &LineMatcher,
+    start: usize,
+    cancel: &AtomicBool,
+    progress: &AtomicU64,
+) -> Result<Option<usize>, ()> {
+    let mut end = start.saturating_add(1);
+    while end > 0 {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(());
+        }
+        let chunk_start = end.saturating_sub(SCAN_WINDOW);
+        let lines = log.lines(chunk_start, end - chunk_start);
+        if lines.is_empty() {
+            break;
+        }
+        for (offset, line) in lines.iter().enumerate().rev() {
+            if matcher.matches(line) {
+                return Ok(Some(chunk_start + offset));
+            }
+        }
+        end = chunk_start;
+        progress.fetch_add(lines.len() as u64, Ordering::Relaxed);
+    }
+    Ok(None)
+}
+
 /// Parses a 1-based line number typed by the user into a 0-based line index.
 /// Returns `None` for non-numeric input, 0, or numbers greater than `line_count`.
 pub fn parse_line_number(input: &str, line_count: usize) -> Option<usize> {
@@ -176,6 +470,7 @@ mod tests {
     use std::fs;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{Duration, Instant};
 
     static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -453,5 +748,252 @@ mod tests {
         assert_eq!(parse_line_number("-1", 5), None);
         assert_eq!(parse_line_number("1", 0), None);
         assert_eq!(parse_line_number("1.5", 5), None);
+    }
+
+    fn finish_job(job: &mut SearchJob) -> SearchOutcome {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Some(outcome) = job.try_finish() {
+                return outcome;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "background search did not finish"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn background_search_matches_sync_semantics_and_wraps() {
+        let temp = TempLog::new(SAMPLE);
+        let log = temp.open();
+
+        let mut job = SearchJob::start(
+            &log,
+            query("alpha", false),
+            None,
+            5,
+            SearchDirection::Forward,
+        )
+        .unwrap();
+        assert_eq!(
+            finish_job(&mut job),
+            SearchOutcome {
+                hit: Some(0),
+                wrapped: false
+            }
+        );
+        assert_eq!(job.progress(), 1.0);
+
+        // Next from the first hit.
+        let mut job = SearchJob::start(
+            &log,
+            query("alpha", false),
+            Some(0),
+            5,
+            SearchDirection::Forward,
+        )
+        .unwrap();
+        assert_eq!(
+            finish_job(&mut job),
+            SearchOutcome {
+                hit: Some(4),
+                wrapped: false
+            }
+        );
+
+        // Forward from the last hit wraps to the first.
+        let mut job = SearchJob::start(
+            &log,
+            query("alpha", false),
+            Some(4),
+            5,
+            SearchDirection::Forward,
+        )
+        .unwrap();
+        assert_eq!(
+            finish_job(&mut job),
+            SearchOutcome {
+                hit: Some(0),
+                wrapped: true
+            }
+        );
+
+        // The primary scan misses after the current hit, then the wrap scan finds it.
+        let mut job = SearchJob::start(
+            &log,
+            query("beta", true),
+            Some(3),
+            5,
+            SearchDirection::Forward,
+        )
+        .unwrap();
+        assert_eq!(
+            finish_job(&mut job),
+            SearchOutcome {
+                hit: Some(3),
+                wrapped: true
+            }
+        );
+
+        // Backward from the first hit wraps to the last.
+        let mut job = SearchJob::start(
+            &log,
+            query("alpha", false),
+            Some(0),
+            5,
+            SearchDirection::Backward,
+        )
+        .unwrap();
+        assert_eq!(
+            finish_job(&mut job),
+            SearchOutcome {
+                hit: Some(4),
+                wrapped: true
+            }
+        );
+
+        // Backward with no current hit starts at the last line.
+        let mut job = SearchJob::start(
+            &log,
+            query("alpha", false),
+            None,
+            5,
+            SearchDirection::Backward,
+        )
+        .unwrap();
+        assert_eq!(
+            finish_job(&mut job),
+            SearchOutcome {
+                hit: Some(4),
+                wrapped: false
+            }
+        );
+
+        let mut job = SearchJob::start(
+            &log,
+            query("missing", false),
+            Some(0),
+            5,
+            SearchDirection::Forward,
+        )
+        .unwrap();
+        assert_eq!(
+            finish_job(&mut job),
+            SearchOutcome {
+                hit: None,
+                wrapped: false
+            }
+        );
+        assert_eq!(job.progress(), 1.0);
+
+        let mut job =
+            SearchJob::start(&log, query("", false), None, 5, SearchDirection::Forward).unwrap();
+        assert_eq!(
+            finish_job(&mut job),
+            SearchOutcome {
+                hit: None,
+                wrapped: false
+            }
+        );
+    }
+
+    #[test]
+    fn background_search_scans_multiple_windows() {
+        let mut contents = String::new();
+        for i in 0..2500 {
+            if i == 1500 {
+                contents.push_str("target line\n");
+            } else {
+                contents.push_str(&format!("filler line {i}\n"));
+            }
+        }
+        let temp = TempLog::new(&contents);
+        let log = temp.open();
+        let q = query("TARGET", false);
+
+        let mut job =
+            SearchJob::start(&log, q.clone(), None, 2500, SearchDirection::Forward).unwrap();
+        assert_eq!(
+            finish_job(&mut job),
+            SearchOutcome {
+                hit: Some(1500),
+                wrapped: false
+            }
+        );
+        assert_eq!(job.progress(), 1.0);
+
+        let mut job =
+            SearchJob::start(&log, q.clone(), None, 2500, SearchDirection::Backward).unwrap();
+        assert_eq!(
+            finish_job(&mut job),
+            SearchOutcome {
+                hit: Some(1500),
+                wrapped: false
+            }
+        );
+
+        // Starting just after the only match scans to the end and wraps back to it.
+        let mut job =
+            SearchJob::start(&log, q, Some(1500), 2500, SearchDirection::Forward).unwrap();
+        assert_eq!(
+            finish_job(&mut job),
+            SearchOutcome {
+                hit: Some(1500),
+                wrapped: true
+            }
+        );
+    }
+
+    #[test]
+    fn background_search_cancel_is_prompt_and_joins_worker() {
+        let mut contents = String::new();
+        for i in 0..200_000 {
+            contents.push_str(&format!("filler line {i}\n"));
+        }
+        let temp = TempLog::new(&contents);
+        let log = temp.open();
+        let line_count = log.line_count();
+        let q = query("missing-needle", false);
+
+        // Cancel while the scan is in flight; the job must finish promptly with no hit.
+        let mut job =
+            SearchJob::start(&log, q.clone(), None, line_count, SearchDirection::Forward).unwrap();
+        let wait_started = Instant::now();
+        while job.progress() == 0.0 && wait_started.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        job.cancel();
+        let cancel_at = Instant::now();
+        let outcome = finish_job(&mut job);
+        assert!(
+            cancel_at.elapsed() < Duration::from_secs(2),
+            "cancelled search took {:?}",
+            cancel_at.elapsed()
+        );
+        assert_eq!(
+            outcome,
+            SearchOutcome {
+                hit: None,
+                wrapped: false
+            }
+        );
+        assert!(job.worker.is_none());
+
+        // Dropping a job cancels and joins the worker before returning.
+        let mut job =
+            SearchJob::start(&log, q, None, line_count, SearchDirection::Forward).unwrap();
+        let progress = job.progress.clone();
+        let total = job.total_lines as u64;
+        job.cancel();
+        let drop_at = Instant::now();
+        drop(job);
+        assert!(
+            drop_at.elapsed() < Duration::from_secs(2),
+            "dropping a cancelled search took {:?}",
+            drop_at.elapsed()
+        );
+        assert_eq!(progress.load(Ordering::Relaxed), total);
     }
 }

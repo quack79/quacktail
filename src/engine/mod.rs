@@ -200,6 +200,47 @@ impl LogFile {
         }
     }
 
+    /// Returns an independent reader over the content currently indexed by this
+    /// `LogFile`, without rebuilding the index or blocking on file I/O. Used by
+    /// background search workers so the UI thread keeps its own reader.
+    pub fn clone_for_search(&self) -> Result<LogFile, String> {
+        if matches!(self.content, Content::Loading(_)) {
+            return Err("still indexing".to_owned());
+        }
+        let file = self
+            .file
+            .try_clone()
+            .map_err(|err| format!("clone {} failed: {err}", self.path.display()))?;
+        let identity = Handle::from_file(
+            file.try_clone()
+                .map_err(|err| format!("clone {} failed: {err}", self.path.display()))?,
+        )
+        .map_err(|err| format!("identity {} failed: {err}", self.path.display()))?;
+        let content = match &self.content {
+            Content::Plain(plain) => Content::Plain(Plain {
+                checkpoints: plain.checkpoints.clone(),
+                line_count: plain.line_count,
+                indexed_len: plain.indexed_len,
+                unterminated_last: plain.unterminated_last,
+                cache: BlockCache::default(),
+            }),
+            Content::Gzip(gzip) => Content::Gzip(Gzip {
+                lines: gzip.lines.clone(),
+                disk_len: gzip.disk_len,
+                mtime: gzip.mtime,
+            }),
+            Content::Loading(_) => return Err("still indexing".to_owned()),
+        };
+        Ok(LogFile {
+            path: self.path.clone(),
+            encoding: self.encoding,
+            file,
+            identity,
+            error: None,
+            content,
+        })
+    }
+
     /// Cheap status snapshot for the status bar.
     pub fn status(&self) -> FileStatus {
         let (line_count, size_bytes, is_gzip) = match &self.content {

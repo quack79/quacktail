@@ -10,12 +10,13 @@ use eframe::egui::{
 
 use crate::engine::LogFile;
 use crate::highlight::{self, HighlightRule, Highlighter};
-use crate::search::{self, SearchDirection, SearchQuery};
+use crate::search::{self, SearchDirection, SearchJob, SearchQuery};
 
 const ROW_HEIGHT: f32 = 18.0;
 const FONT_SIZE: f32 = 13.0;
 /// Slack used when comparing the scroll position with the end of the content.
 const BOTTOM_TOLERANCE: f32 = 4.0;
+const SEARCH_REPAINT_INTERVAL: Duration = Duration::from_millis(50);
 const REPAINT_INTERVAL: Duration = Duration::from_millis(100);
 const IDLE_REPAINT_INTERVAL: Duration = Duration::from_millis(1000);
 const THEME_STORAGE_KEY: &str = "theme";
@@ -79,6 +80,7 @@ struct SearchState {
     match_case: bool,
     focus_requested: bool,
     last_hit: Option<usize>,
+    job: Option<SearchJob>,
     status: Option<String>,
     status_is_error: bool,
 }
@@ -469,6 +471,7 @@ impl QuacktailApp {
             return;
         };
         let mut close = false;
+        let mut cancel_search = false;
 
         ui.horizontal(|ui| {
             ui.label("Find:");
@@ -483,6 +486,7 @@ impl QuacktailApp {
                 tab.search.focus_requested = false;
             }
             if response.changed() {
+                tab.search.job = None;
                 tab.search.last_hit = None;
                 tab.search.status = None;
                 tab.search.status_is_error = false;
@@ -492,6 +496,7 @@ impl QuacktailApp {
                 .on_hover_text("Case sensitive")
                 .changed()
             {
+                tab.search.job = None;
                 tab.search.last_hit = None;
                 tab.search.status = None;
                 tab.search.status_is_error = false;
@@ -532,11 +537,21 @@ impl QuacktailApp {
                 close = true;
             }
             if ui.input(|input| input.key_pressed(Key::Escape)) {
-                close = true;
+                if tab.search.job.is_some() {
+                    cancel_search = true;
+                } else {
+                    close = true;
+                }
             }
         });
 
+        if cancel_search {
+            tab.search.job = None;
+            tab.search.status = Some("Search cancelled".to_owned());
+            tab.search.status_is_error = false;
+        }
         if close {
+            tab.search.job = None;
             tab.search.open = false;
         }
     }
@@ -1039,9 +1054,12 @@ impl eframe::App for QuacktailApp {
                 }
             }
         }
-        // Poll fast while a tab is following or indexing; elsewhere a slow tick is
-        // enough to notice rotation/truncation while staying idle at ~0% CPU.
-        if self
+        poll_search_jobs(&mut self.tabs);
+        // Repaint quickly while a background search reports progress, poll slower
+        // while a tab is following or indexing, and stay idle otherwise.
+        if self.tabs.iter().any(|tab| tab.search.job.is_some()) {
+            ctx.request_repaint_after(SEARCH_REPAINT_INTERVAL);
+        } else if self
             .tabs
             .iter()
             .any(|tab| tab.follow || tab.log.is_indexing())
@@ -1303,6 +1321,8 @@ fn jump_to_line(tab: &mut Tab, line_index: usize, line_count: usize) {
 }
 
 fn perform_search(tab: &mut Tab, direction: SearchDirection) {
+    // Cancel any in-flight search before validating the new one.
+    tab.search.job = None;
     if tab.log.is_indexing() {
         tab.search.status = Some("Indexing in progress…".to_owned());
         tab.search.status_is_error = false;
@@ -1326,46 +1346,55 @@ fn perform_search(tab: &mut Tab, direction: SearchDirection) {
     }
 
     let current = tab.search.last_hit.filter(|&hit| hit < line_count);
-    let (start, wrapping) = match direction {
-        SearchDirection::Forward => match current {
-            Some(hit) if hit + 1 < line_count => (hit + 1, false),
-            Some(_) => (0, true),
-            None => (0, false),
-        },
-        SearchDirection::Backward => match current {
-            Some(hit) if hit > 0 => (hit - 1, false),
-            Some(_) => (line_count - 1, true),
-            None => (line_count - 1, false),
-        },
-    };
-
-    let mut hit = search::find_match(&mut tab.log, &query, start, direction);
-    let mut wrapped = wrapping;
-    if hit.is_none() && current.is_some() && !wrapping {
-        wrapped = true;
-        let wrap_start = match direction {
-            SearchDirection::Forward => 0,
-            SearchDirection::Backward => line_count - 1,
-        };
-        hit = search::find_match(&mut tab.log, &query, wrap_start, direction);
-    }
-
-    match hit {
-        Some(hit) => {
-            tab.search.last_hit = Some(hit);
+    match SearchJob::start(&tab.log, query, current, line_count, direction) {
+        Ok(job) => {
+            tab.search.job = Some(job);
+            tab.search.status = Some("Searching… 0%".to_owned());
             tab.search.status_is_error = false;
-            let label = format!("Line {}", format_thousands(hit + 1));
-            tab.search.status = Some(if wrapped {
-                format!("{label} (wrapped)")
-            } else {
-                label
-            });
-            jump_to_line(tab, hit, line_count);
         }
-        None => {
-            tab.search.last_hit = None;
-            tab.search.status = Some("No matches".to_owned());
-            tab.search.status_is_error = true;
+        Err(err) => {
+            let still_indexing = err == "still indexing";
+            tab.search.status = Some(if still_indexing {
+                "Indexing in progress…".to_owned()
+            } else {
+                err
+            });
+            tab.search.status_is_error = !still_indexing;
+        }
+    }
+}
+
+fn poll_search_jobs(tabs: &mut [Tab]) {
+    for tab in tabs {
+        let Some(job) = tab.search.job.as_mut() else {
+            continue;
+        };
+        let progress = job.progress();
+        let outcome = job.try_finish();
+        if let Some(outcome) = outcome {
+            tab.search.job = None;
+            let line_count = tab.log.line_count();
+            match outcome.hit.filter(|&hit| hit < line_count) {
+                Some(hit) => {
+                    tab.search.last_hit = Some(hit);
+                    tab.search.status_is_error = false;
+                    let label = format!("Line {}", format_thousands(hit + 1));
+                    tab.search.status = Some(if outcome.wrapped {
+                        format!("{label} (wrapped)")
+                    } else {
+                        label
+                    });
+                    jump_to_line(tab, hit, line_count);
+                }
+                None => {
+                    tab.search.last_hit = None;
+                    tab.search.status = Some("No matches".to_owned());
+                    tab.search.status_is_error = true;
+                }
+            }
+        } else {
+            let percent = (progress.clamp(0.0, 1.0) * 100.0).round() as u32;
+            tab.search.status = Some(format!("Searching… {percent}%"));
         }
     }
 }
