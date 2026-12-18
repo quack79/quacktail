@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //! Tail engine: sparse line index + lazy line loading, follow, rotation/truncation
 //! reload, gzip snapshots and encoding detection.
 //!

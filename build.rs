@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //! Embeds the Windows executable icon and VERSIONINFO resource on Windows targets.
 //!
 //! On other platforms this is a no-op. The resource script is generated into

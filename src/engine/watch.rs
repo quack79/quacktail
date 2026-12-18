@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //! Event-driven file-change notification for followed log files.
 //!
 //! A [`LogWatcher`] watches the log file's parent directory non-recursively and

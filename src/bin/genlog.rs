@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //! genlog - generate and append synthetic QuackTail test logs.
 
 use std::fs::{self, File, OpenOptions};

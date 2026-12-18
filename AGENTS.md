@@ -20,6 +20,7 @@ bd close <id>               # when the acceptance criteria pass
 - Each bead says which files it owns. Stay inside them; if you must touch another lane's file,
   keep the change small and say so in the bead (`bd update <id> --append-notes "..."`).
 - C# references in beads are paths under `/Volumes/Ext/snaketail/src/`.
+- New source files start with `// SPDX-License-Identifier: GPL-3.0-only`.
 - File new problems as beads (`bd create "..." -t bug -p 2 --deps discovered-from:<id>`).
 - The bead database (`.beads/embeddeddolt/`) is not in git; `.beads/issues.jsonl` is the
   committed copy. Run `bd export -o .beads/issues.jsonl` and commit it with your work after

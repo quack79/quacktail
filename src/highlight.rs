@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //! Keyword highlighting: text or regex rules mapped to a line colour.
 //!
 //! Contract (do not change without updating `src/app.rs`):

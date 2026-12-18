@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //! Encoding detection (owned by the tail engine piece; see `engine/mod.rs`).
 
 use std::fs::File;

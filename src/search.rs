@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-only
 //! Find-in-log over a `LogFile`, plus jump-to-line parsing.
 //!
 //! Contract (do not change without updating `src/app.rs`):

@@ -206,3 +206,18 @@ Checks: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
 x86_64-pc-windows-msvc` and `--target x86_64-unknown-linux-gnu`. Measured
 before/after comparisons in the table re-ran the pre-fix binary (`dc1ce86`) on
 the same Mac in the same session.
+
+## Licence and credits
+
+QuackTail is licensed under the GNU General Public License v3.0 only
+(GPL-3.0-only); see [LICENSE](LICENSE) for the full text.
+
+QuackTail is a fork of [SnakeTail](https://github.com/snakefoot/snaketail-net)
+by Rolf Kristensen (snakefoot), by way of
+[sunnybug/snaketail-net](https://github.com/sunnybug/snaketail-net). The Rust
+rewrite follows the C# QuackTail 3.1.1 source, so the SnakeTail and C#
+QuackTail copyrights and GPL-3.0-only terms apply.
+
+Third-party Rust crate licences and notices are in
+[THIRD-PARTY-LICENSES.html](THIRD-PARTY-LICENSES.html); regenerate them with
+`cargo about generate -o THIRD-PARTY-LICENSES.html about.hbs`.
