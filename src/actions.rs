@@ -35,17 +35,21 @@ impl Shortcut {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Menu {
     File,
+    Edit,
     View,
+    Window,
     Help,
 }
 
 impl Menu {
-    pub const ALL: [Menu; 3] = [Menu::File, Menu::View, Menu::Help];
+    pub const ALL: [Menu; 5] = [Menu::File, Menu::Edit, Menu::View, Menu::Window, Menu::Help];
 
     pub fn title(self) -> &'static str {
         match self {
             Menu::File => "File",
+            Menu::Edit => "Edit",
             Menu::View => "View",
+            Menu::Window => "Window",
             Menu::Help => "Help",
         }
     }
@@ -127,8 +131,10 @@ impl ActionRegistry {
                 0u8,
                 match placement.menu {
                     Menu::File => 0,
-                    Menu::View => 1,
-                    Menu::Help => 2,
+                    Menu::Edit => 1,
+                    Menu::View => 2,
+                    Menu::Window => 3,
+                    Menu::Help => 4,
                 },
                 placement.order,
             ),

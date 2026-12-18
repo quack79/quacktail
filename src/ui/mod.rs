@@ -16,13 +16,17 @@
 pub mod about;
 pub mod find;
 pub mod highlight_dialog;
+pub mod layout;
 pub mod menu;
 pub mod quickbar;
 pub mod status;
 pub mod tabs;
+pub mod theme;
 pub mod toolbar;
 pub mod view;
+pub mod view_options;
 pub mod wildcard_dialog;
+pub mod window;
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -30,7 +34,10 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Ui};
 
 use crate::actions::{ActionId, ActionRegistry};
+use crate::config::{AppSettings, LayoutMode, ThemeMode};
 use crate::engine::watch::LogWatcher;
+use crate::session;
+use crate::settings::SettingsStore;
 
 /// Only repaint periodically while the background index runs (progress updates).
 const INDEXING_REPAINT_INTERVAL: Duration = Duration::from_millis(100);
@@ -41,7 +48,6 @@ const IDLE_FALLBACK_INTERVAL: Duration = Duration::from_secs(5);
 /// egui schedules delayed repaints slightly early (it subtracts the predicted
 /// frame time), so treat the fallback deadline as due within this slack.
 const FALLBACK_TIMING_SLACK: Duration = Duration::from_millis(50);
-const THEME_STORAGE_KEY: &str = "theme";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Theme {
@@ -57,35 +63,12 @@ impl Theme {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn toggled(self) -> Self {
         match self {
             Theme::Dark => Theme::Light,
             Theme::Light => Theme::Dark,
         }
-    }
-
-    fn as_str(self) -> &'static str {
-        match self {
-            Theme::Dark => "dark",
-            Theme::Light => "light",
-        }
-    }
-
-    fn from_storage(value: &str) -> Option<Self> {
-        match value {
-            "dark" => Some(Theme::Dark),
-            "light" => Some(Theme::Light),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn apply(self, ctx: &egui::Context) {
-        let preference = match self {
-            Theme::Dark => egui::ThemePreference::Dark,
-            Theme::Light => egui::ThemePreference::Light,
-        };
-        ctx.set_theme(preference);
-        ctx.set_visuals(self.visuals());
     }
 }
 
@@ -144,6 +127,18 @@ pub struct UiState {
     pub(crate) active: Option<usize>,
     pub(crate) next_tab_id: u64,
     pub(crate) theme: Theme,
+    pub(crate) theme_mode: ThemeMode,
+    pub(crate) settings: AppSettings,
+    pub(crate) settings_store: Option<SettingsStore>,
+    pub(crate) always_on_top: bool,
+    pub(crate) window_restore_done: bool,
+    pub(crate) window_skip_tracking: u8,
+    pub(crate) layout: LayoutMode,
+    pub(crate) status_note: Option<String>,
+    pub(crate) session: session::SessionState,
+    pub(crate) view_options: view_options::ViewOptionsState,
+    pub(crate) startup_restore_done: bool,
+    pub(crate) tab_drag: Option<usize>,
     pub(crate) show_highlight_editor: bool,
     pub(crate) highlight_dialog: highlight_dialog::DialogState,
     pub(crate) open_error: Option<String>,
@@ -156,19 +151,26 @@ pub struct UiState {
 
 impl UiState {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let theme = cc
-            .storage
-            .and_then(|storage| storage.get_string(THEME_STORAGE_KEY))
-            .and_then(|value| Theme::from_storage(&value))
-            .unwrap_or(Theme::Dark);
-        theme.apply(&cc.egui_ctx);
+        let settings_store = SettingsStore::platform();
+        let settings = settings_store
+            .as_ref()
+            .map_or_else(AppSettings::default, SettingsStore::load);
+        let theme_mode = settings.theme;
+        let always_on_top = settings.always_on_top;
+        theme::apply_mode(&cc.egui_ctx, theme_mode);
+        let theme = theme::effective_theme(&cc.egui_ctx);
 
         let mut actions = ActionRegistry::new();
         menu::register(&mut actions);
         about::register(&mut actions);
         wildcard_dialog::register(&mut actions);
+        theme::register(&mut actions);
+        window::register(&mut actions);
+        session::register(&mut actions);
+        layout::register(&mut actions);
         tabs::register(&mut actions);
         view::register(&mut actions);
+        view_options::register(&mut actions);
         find::register(&mut actions);
         toolbar::register(&mut actions);
         status::register(&mut actions);
@@ -181,6 +183,18 @@ impl UiState {
             active: None,
             next_tab_id: 0,
             theme,
+            theme_mode,
+            settings,
+            settings_store,
+            always_on_top,
+            window_restore_done: false,
+            window_skip_tracking: 0,
+            layout: LayoutMode::None,
+            status_note: None,
+            session: session::SessionState::default(),
+            view_options: view_options::ViewOptionsState::default(),
+            startup_restore_done: false,
+            tab_drag: None,
             show_highlight_editor: false,
             highlight_dialog: highlight_dialog::DialogState::default(),
             open_error: None,
@@ -202,9 +216,26 @@ impl UiState {
         self.tabs.get_mut(index)
     }
 
+    /// Compatibility shim for the old view actions until they move to `theme`.
+    #[allow(dead_code)]
     pub(crate) fn set_theme(&mut self, theme: Theme) {
-        self.theme = theme;
-        theme.apply(&self.ctx);
+        let mode = match theme {
+            Theme::Light => ThemeMode::Light,
+            Theme::Dark => ThemeMode::Dark,
+        };
+        self.set_theme_mode(mode);
+    }
+
+    /// Writes the current application settings to `quacktail.json`.
+    pub(crate) fn persist_settings(&mut self) {
+        if let Some(store) = &self.settings_store {
+            if let Err(err) = store.save(&self.settings) {
+                eprintln!(
+                    "warning: could not save settings {}: {err}",
+                    store.path().display()
+                );
+            }
+        }
     }
 
     /// Enables timing traces on stderr (process start to first frame, open times
@@ -248,7 +279,8 @@ impl UiState {
         }
 
         let watch_ctx = self.ctx.clone();
-        for tab in &mut self.tabs {
+        let active_tab = self.active;
+        for (index, tab) in self.tabs.iter_mut().enumerate() {
             let was_indexing = tab.log.is_indexing();
             let preview_rows = tab.log.line_count();
             let pending = tab.watcher.as_ref().is_some_and(LogWatcher::take_pending);
@@ -268,6 +300,13 @@ impl UiState {
                     tab.watcher = tabs::create_log_watcher(&tab.path, &watch_ctx);
                 }
                 let line_count = tab.log.line_count();
+                if line_count > preview_rows
+                    && !was_indexing
+                    && active_tab != Some(index)
+                    && tab.config.display_change_marker
+                {
+                    tab.unread = true;
+                }
                 if line_count < preview_rows || (was_indexing && !tab.log.is_indexing()) {
                     tab.view.row_cache.clear();
                 }
@@ -362,7 +401,20 @@ impl UiState {
             }
         }
         let ctx = ui.ctx().clone();
+        if !self.startup_restore_done {
+            self.startup_restore_done = true;
+            if self.tabs.is_empty() && std::env::args_os().len() <= 1 {
+                session::restore_last_session(self);
+            }
+        }
+        let previous_theme = self.theme;
+        if self.theme_mode == ThemeMode::System {
+            self.theme = theme::effective_theme(&ctx);
+        }
+        let system_theme_changed = self.theme != previous_theme;
+        self.window_frame_sync(&ctx);
         self.poll_open_dialog();
+        session::poll_session(self);
         self.frame = self.frame.wrapping_add(1);
         self.poll_logs_and_schedule_repaints(&ctx);
 
@@ -378,15 +430,19 @@ impl UiState {
         // Collect shortcut triggers, render the menu bar with pre-action state,
         // then run the chosen actions (matching the previous flag-based order).
         let shortcut_actions = self.actions.consume_shortcuts(&ctx, self);
-        let menu_action = menu::menu_bar_ui(ui, self);
+        let menu_choice = menu::menu_bar_ui(ui, self);
         let theme_before_actions = self.theme;
         for id in shortcut_actions {
             self.run_action(id);
         }
-        if let Some(id) = menu_action {
-            self.run_action(id);
+        if let Some(choice) = menu_choice {
+            match choice {
+                menu::MenuChoice::Action(id) => self.run_action(id),
+                menu::MenuChoice::OpenRecent(path) => crate::recent::pick_recent(self, &path),
+                menu::MenuChoice::ClearRecent => crate::recent::clear_recent(self),
+            }
         }
-        if self.theme != theme_before_actions {
+        if self.theme != theme_before_actions || system_theme_changed {
             ui.style_mut().visuals = self.theme.visuals();
             ctx.request_repaint();
         }
@@ -423,23 +479,31 @@ impl UiState {
             status::status_bar_ui(ui, self);
         });
         egui::CentralPanel::default().show(ui, |ui| {
-            view::central_ui(ui, self);
+            layout::central_ui(ui, self);
         });
 
         if self.show_highlight_editor {
             highlight_dialog::window(self, &ctx);
         }
+        view_options::window(self, &ctx);
         about::window(&ctx);
         wildcard_dialog::window(&ctx, self);
         crate::platform::update::window(&ctx);
+        session::report_window(&mut self.session, &ctx);
 
         if let Some(timing) = self.timing.as_mut() {
             timing.record(frame_started.elapsed());
         }
     }
 
-    pub(crate) fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        storage.set_string(THEME_STORAGE_KEY, self.theme.as_str().to_owned());
+    pub(crate) fn save(&mut self, _storage: &mut dyn eframe::Storage) {
+        session::save_last_session(self);
+    }
+
+    /// Persists the last session and settings when the app exits, even when
+    /// eframe does not call `save` (no persistence storage configured).
+    pub(crate) fn save_on_exit(&mut self) {
+        session::save_last_session(self);
     }
 }
 

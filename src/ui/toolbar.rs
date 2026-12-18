@@ -5,7 +5,8 @@
 use eframe::egui::{self, Ui};
 
 use crate::actions::ActionRegistry;
-use crate::ui::{find, tabs, view, Theme, UiState};
+use crate::config::ThemeMode;
+use crate::ui::{find, tabs, theme, view, UiState};
 
 /// Toolbar-only actions (future lane work) register here.
 pub(crate) fn register(_registry: &mut ActionRegistry) {}
@@ -13,7 +14,7 @@ pub(crate) fn register(_registry: &mut ActionRegistry) {}
 pub(crate) fn toolbar_ui(ui: &mut Ui, state: &mut UiState) {
     let follow = state.active_tab().is_some_and(|tab| tab.view.follow);
     let rules_open = state.show_highlight_editor;
-    let theme = state.theme;
+    let theme_mode = state.theme_mode;
 
     let mut close_tab = false;
     let mut toggle_follow = false;
@@ -73,9 +74,10 @@ pub(crate) fn toolbar_ui(ui: &mut Ui, state: &mut UiState) {
         if ui.button(rules_text).clicked() {
             rules = true;
         }
-        let theme_text = match theme {
-            Theme::Dark => "Theme: Dark",
-            Theme::Light => "Theme: Light",
+        let theme_text = match theme_mode {
+            ThemeMode::Dark => "Theme: Dark",
+            ThemeMode::Light => "Theme: Light",
+            ThemeMode::System => "Theme: Follow system",
         };
         if ui
             .button(theme_text)
@@ -102,6 +104,6 @@ pub(crate) fn toolbar_ui(ui: &mut Ui, state: &mut UiState) {
         state.run_action(view::OPEN_HIGHLIGHT_EDITOR);
     }
     if toggle_theme {
-        state.run_action(view::TOGGLE_THEME);
+        state.run_action(theme::TOGGLE_THEME);
     }
 }

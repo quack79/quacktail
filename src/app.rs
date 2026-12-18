@@ -59,3 +59,9 @@ impl eframe::App for QuacktailApp {
         self.state.save(storage);
     }
 }
+
+impl Drop for QuacktailApp {
+    fn drop(&mut self) {
+        self.state.save_on_exit();
+    }
+}

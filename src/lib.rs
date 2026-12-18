@@ -8,6 +8,8 @@ pub mod engine;
 pub mod filter;
 pub mod highlight;
 pub mod platform;
+pub mod recent;
 pub mod search;
+pub mod session;
 pub mod settings;
 pub mod ui;

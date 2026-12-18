@@ -10,7 +10,7 @@ use std::time::Instant;
 use eframe::egui::{self, Key, Modifiers, Ui};
 
 use crate::actions::{Action, ActionId, ActionRegistry, Menu, MenuPlacement, Shortcut};
-use crate::config::{ViewConfig, ViewDefaults};
+use crate::config::{LayoutMode, ViewConfig, ViewDefaults};
 use crate::engine::watch::LogWatcher;
 use crate::engine::LogFile;
 use crate::filter::FilterIndex;
@@ -34,10 +34,10 @@ pub(crate) fn register(registry: &mut ActionRegistry) {
     registry.register(Action {
         id: CLOSE_TAB,
         label: "Close tab",
-        shortcut: None,
+        shortcut: Some(Shortcut::new(Modifiers::COMMAND, Key::F4)),
         enabled: |state| state.active.is_some(),
         run: |state| state.close_active_tab(),
-        menu: Some(MenuPlacement::new(Menu::File, 20)),
+        menu: Some(MenuPlacement::new(Menu::File, 11)),
     });
 }
 
@@ -57,6 +57,10 @@ pub struct Tab {
     pub(crate) config: ViewConfig,
     /// Compiled highlighting rules for this view (rebuilt on rule edits).
     pub(crate) highlighter: Highlighter,
+    /// Inactive tab received appended lines since it was last active.
+    pub(crate) unread: bool,
+    /// Alert marker set through [`UiState::set_tab_warning`].
+    pub(crate) warning: bool,
     /// Background filtered line index for the quick keyword bar.
     pub(crate) filter: Option<FilterIndex>,
     /// Last quick-filter start error (for example while the file indexes).
@@ -83,16 +87,27 @@ impl Tab {
             find: FindState::default(),
             config,
             highlighter,
+            unread: false,
+            warning: false,
             filter: None,
             filter_error: None,
         }
     }
 
     pub(crate) fn display_name(&self) -> String {
-        match self.path.file_name() {
+        let file_name = match self.path.file_name() {
             Some(name) => name.to_string_lossy().into_owned(),
             None => self.path.display().to_string(),
+        };
+        if self.config.title_match_filename {
+            return file_name;
         }
+        self.config
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+            .map_or(file_name, str::to_owned)
     }
 }
 
@@ -123,7 +138,9 @@ impl UiState {
     /// Opens each path as a tab, activating it. Paths already open are activated;
     /// failures show in the error banner, like File > Open.
     pub(crate) fn open_files(&mut self, paths: impl IntoIterator<Item = PathBuf>) {
+        let mut any = false;
         for path in paths {
+            any = true;
             let started = self.timing.as_ref().map(|_| Instant::now());
             let before = self.tabs.len();
             self.open_path(path.clone());
@@ -147,12 +164,49 @@ impl UiState {
                 }
             }
         }
+        if !any && self.tabs.is_empty() {
+            self.startup_restore_done = true;
+            crate::session::restore_last_session(self);
+        }
+    }
+
+    pub(crate) fn open_tab_with_config(&mut self, config: ViewConfig) -> Result<usize, String> {
+        let path = config.path.clone();
+        if let Some(index) = self.tabs.iter().position(|tab| tab.path == path) {
+            self.tabs[index].config = config;
+            self.tabs[index].highlighter = Highlighter::new(&self.tabs[index].config.keywords);
+            self.tabs[index].view.row_cache.clear();
+            self.activate_tab(index);
+            self.open_error = None;
+            return Ok(index);
+        }
+        match LogFile::open_lazy(&path) {
+            Ok(log) => {
+                self.next_tab_id += 1;
+                let id = self.next_tab_id;
+                let watcher = create_log_watcher(&path, &self.ctx);
+                self.tabs.push(Tab::new(id, path, log, watcher, config));
+                let index = self.tabs.len() - 1;
+                self.activate_tab(index);
+                self.open_error = None;
+                self.ctx.request_repaint();
+                Ok(index)
+            }
+            Err(error) => Err(format!("Could not open {}: {error}", path.display())),
+        }
+    }
+
+    pub(crate) fn close_all_tabs(&mut self) {
+        self.tabs.clear();
+        self.active = None;
+        self.layout = LayoutMode::None;
     }
 
     pub(crate) fn open_path(&mut self, path: PathBuf) {
         if let Some(index) = self.tabs.iter().position(|tab| tab.path == path) {
-            self.active = Some(index);
+            self.activate_tab(index);
             self.open_error = None;
+            crate::recent::record_recent(self, &path);
             return;
         }
         match LogFile::open_lazy(&path) {
@@ -161,8 +215,10 @@ impl UiState {
                 let id = self.next_tab_id;
                 let watcher = create_log_watcher(&path, &self.ctx);
                 let config = ViewConfig::with_defaults(&path, &ViewDefaults::default());
+                crate::recent::record_recent(self, &path);
                 self.tabs.push(Tab::new(id, path, log, watcher, config));
-                self.active = Some(self.tabs.len() - 1);
+                let index = self.tabs.len() - 1;
+                self.activate_tab(index);
                 self.open_error = None;
                 self.ctx.request_repaint();
             }
@@ -227,10 +283,16 @@ impl UiState {
         if self.tabs.is_empty() {
             self.active = None;
         } else if let Some(active) = self.active {
-            if active == index {
-                self.active = Some(index.min(self.tabs.len() - 1));
+            let new_active = if active == index {
+                index.min(self.tabs.len() - 1)
             } else if active > index {
-                self.active = Some(active - 1);
+                active - 1
+            } else {
+                active
+            };
+            self.active = Some(new_active);
+            if let Some(tab) = self.tabs.get_mut(new_active) {
+                tab.unread = false;
             }
         }
     }
@@ -240,12 +302,139 @@ impl UiState {
             self.close_tab(index);
         }
     }
+
+    /// Closes every tab except `index`, which becomes the active tab.
+    pub(crate) fn close_other_tabs(&mut self, index: usize) {
+        if index >= self.tabs.len() {
+            return;
+        }
+        let keep = self.tabs.remove(index);
+        self.tabs.clear();
+        self.tabs.push(keep);
+        self.active = Some(0);
+        if let Some(tab) = self.tabs.first_mut() {
+            tab.unread = false;
+        }
+    }
+
+    /// Activates the tab at `index` and clears its unread marker.
+    pub(crate) fn activate_tab(&mut self, index: usize) {
+        if let Some(tab) = self.tabs.get_mut(index) {
+            tab.unread = false;
+            self.active = Some(index);
+        }
+    }
+
+    /// Stable id of the active tab, for alert markers.
+    pub fn active_tab_id(&self) -> Option<u64> {
+        self.active_tab().map(|tab| tab.id)
+    }
+
+    /// Sets or clears the alert/warning marker shown on a tab (used by keyword
+    /// alert highlighting).
+    pub fn set_tab_warning(&mut self, tab_id: u64, warning: bool) {
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == tab_id) {
+            tab.warning = warning;
+        }
+    }
+
+    /// Sets or clears the alert/warning marker on the active tab.
+    pub fn set_active_tab_warning(&mut self, warning: bool) {
+        if let Some(tab) = self.active_tab_mut() {
+            tab.warning = warning;
+        }
+    }
+}
+
+/// Reorders `items` by moving `from` to `to`, returning whether it moved.
+pub(crate) fn reorder_vec<T>(items: &mut Vec<T>, from: usize, to: usize) -> bool {
+    if from == to || from >= items.len() || to >= items.len() {
+        return false;
+    }
+    let item = items.remove(from);
+    items.insert(to, item);
+    true
+}
+
+/// New index of `index` after moving `from` to `to`.
+pub(crate) fn moved_index(index: usize, from: usize, to: usize) -> usize {
+    if index == from {
+        to
+    } else if from < to && index > from && index <= to {
+        index - 1
+    } else if from > to && index >= to && index < from {
+        index + 1
+    } else {
+        index
+    }
+}
+
+pub(crate) fn reorder_tabs(
+    tabs: &mut Vec<Tab>,
+    active: &mut Option<usize>,
+    from: usize,
+    to: usize,
+) {
+    if reorder_vec(tabs, from, to) {
+        if let Some(index) = active.as_mut() {
+            *index = moved_index(*index, from, to);
+        }
+    }
+}
+
+fn drop_target(rects: &[egui::Rect], x: f32) -> Option<usize> {
+    if rects.is_empty() {
+        return None;
+    }
+    for (index, rect) in rects.iter().enumerate() {
+        if x >= rect.left() && x <= rect.right() {
+            return Some(index);
+        }
+    }
+    rects
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| {
+            (x - a.center().x)
+                .abs()
+                .total_cmp(&(x - b.center().x).abs())
+        })
+        .map(|(index, _)| index)
+}
+
+fn open_containing_folder(path: &std::path::Path) {
+    #[cfg(target_os = "windows")]
+    {
+        let _ = std::process::Command::new("explorer.exe")
+            .arg(format!("/select,{}", path.display()))
+            .spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open")
+            .arg("-R")
+            .arg(path)
+            .spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let folder = path.parent().unwrap_or(path);
+        let _ = std::process::Command::new("xdg-open").arg(folder).spawn();
+    }
 }
 
 pub(crate) fn tab_bar_ui(ui: &mut Ui, state: &mut UiState) {
     let mut activate = None;
     let mut close = None;
     let mut open = false;
+    let mut context_open_folder = None;
+    let mut context_copy_path = None;
+    let mut context_close = None;
+    let mut context_close_others = None;
+    let mut drag_started = None;
+    let mut drag_stopped_pos = None;
+    let mut tab_rects: Vec<egui::Rect> = Vec::with_capacity(state.tabs.len());
+    let active = state.active;
 
     egui::ScrollArea::horizontal()
         .id_salt("quacktail_tab_bar_scroll")
@@ -253,14 +442,62 @@ pub(crate) fn tab_bar_ui(ui: &mut Ui, state: &mut UiState) {
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 for (index, tab) in state.tabs.iter().enumerate() {
-                    let selected = state.active == Some(index);
+                    let selected = active == Some(index);
                     let name = tab.display_name();
-                    if ui
+                    let path = tab.path.clone();
+                    let label = ui
                         .selectable_label(selected, name)
-                        .on_hover_text(tab.path.display().to_string())
-                        .clicked()
-                    {
+                        .on_hover_text(path.display().to_string());
+                    label.context_menu(|ui| {
+                        if ui.button("Open Folder").clicked() {
+                            context_open_folder = Some(index);
+                            ui.close();
+                        }
+                        if ui.button("Copy Path").clicked() {
+                            context_copy_path = Some(index);
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button("Close").clicked() {
+                            context_close = Some(index);
+                            ui.close();
+                        }
+                        if ui.button("Close Others").clicked() {
+                            context_close_others = Some(index);
+                            ui.close();
+                        }
+                    });
+                    if label.clicked() {
                         activate = Some(index);
+                    }
+                    if label.middle_clicked() {
+                        close = Some(index);
+                    }
+                    let drag_id = egui::Id::new(("quacktail_tab_drag", tab.id));
+                    let drag_response = ui.interact(label.rect, drag_id, egui::Sense::drag());
+                    if drag_response.drag_started() {
+                        drag_started = Some(index);
+                    }
+                    if drag_response.drag_stopped() {
+                        drag_stopped_pos = ui
+                            .ctx()
+                            .pointer_interact_pos()
+                            .or_else(|| drag_response.interact_pointer_pos());
+                    }
+                    if tab.unread || tab.warning {
+                        let (dot_rect, dot_response) =
+                            ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                        let color = if tab.warning {
+                            egui::Color32::from_rgb(255, 193, 7)
+                        } else {
+                            egui::Color32::from_rgb(220, 53, 69)
+                        };
+                        ui.painter().circle_filled(dot_rect.center(), 4.0, color);
+                        let _ = dot_response.on_hover_text(if tab.warning {
+                            "Alert"
+                        } else {
+                            "Changed since last viewed"
+                        });
                     }
                     let close_response = ui.small_button("x").on_hover_text("Close tab");
                     close_response.widget_info(|| {
@@ -273,6 +510,7 @@ pub(crate) fn tab_bar_ui(ui: &mut Ui, state: &mut UiState) {
                     if close_response.clicked() {
                         close = Some(index);
                     }
+                    tab_rects.push(label.rect.union(close_response.rect));
                 }
                 if ui.button("Open...").clicked() {
                     open = true;
@@ -280,13 +518,83 @@ pub(crate) fn tab_bar_ui(ui: &mut Ui, state: &mut UiState) {
             });
         });
 
+    if let Some(from) = drag_started {
+        state.tab_drag = Some(from);
+    }
+    if let Some(pos) = drag_stopped_pos {
+        if let Some(from) = state.tab_drag.take() {
+            if let Some(to) = drop_target(&tab_rects, pos.x) {
+                reorder_tabs(&mut state.tabs, &mut state.active, from, to);
+                activate = None;
+            }
+        }
+    }
+    if let Some(index) = context_open_folder {
+        if let Some(tab) = state.tabs.get(index) {
+            open_containing_folder(&tab.path);
+        }
+    }
+    if let Some(index) = context_copy_path {
+        if let Some(tab) = state.tabs.get(index) {
+            state.ctx.copy_text(tab.path.display().to_string());
+        }
+    }
+    if let Some(index) = context_close_others {
+        state.close_other_tabs(index);
+    }
+    if let Some(index) = context_close {
+        state.close_tab(index);
+    }
     if let Some(index) = activate {
-        state.active = Some(index);
+        state.activate_tab(index);
     }
     if let Some(index) = close {
         state.close_tab(index);
     }
     if open {
         state.run_action(OPEN_FILE);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn moved_index_adjusts_for_moves() {
+        assert_eq!(moved_index(0, 0, 2), 2);
+        assert_eq!(moved_index(1, 0, 2), 0);
+        assert_eq!(moved_index(2, 0, 2), 1);
+        assert_eq!(moved_index(2, 2, 0), 0);
+        assert_eq!(moved_index(0, 2, 0), 1);
+        assert_eq!(moved_index(1, 2, 0), 2);
+        assert_eq!(moved_index(1, 0, 2), 0);
+        assert_eq!(moved_index(3, 0, 2), 3);
+    }
+
+    #[test]
+    fn reorder_vec_moves_and_rejects_invalid() {
+        let mut items = vec!["a", "b", "c", "d"];
+        assert!(reorder_vec(&mut items, 0, 2));
+        assert_eq!(items, vec!["b", "c", "a", "d"]);
+        assert!(reorder_vec(&mut items, 3, 1));
+        assert_eq!(items, vec!["b", "d", "c", "a"]);
+        assert!(!reorder_vec(&mut items, 1, 1));
+        assert!(!reorder_vec(&mut items, 0, 9));
+        assert_eq!(items, vec!["b", "d", "c", "a"]);
+    }
+
+    #[test]
+    fn drop_target_uses_pointer_rect_or_nearest() {
+        let rects = vec![
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(40.0, 20.0)),
+            egui::Rect::from_min_max(egui::pos2(50.0, 0.0), egui::pos2(90.0, 20.0)),
+            egui::Rect::from_min_max(egui::pos2(100.0, 0.0), egui::pos2(140.0, 20.0)),
+        ];
+        assert_eq!(drop_target(&rects, 10.0), Some(0));
+        assert_eq!(drop_target(&rects, 45.0), Some(0));
+        assert_eq!(drop_target(&rects, 70.0), Some(1));
+        assert_eq!(drop_target(&rects, 130.0), Some(2));
+        assert_eq!(drop_target(&[], 10.0), None);
     }
 }

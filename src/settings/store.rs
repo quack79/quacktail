@@ -164,6 +164,7 @@ mod tests {
                 height: Some(962),
                 maximized: true,
             },
+            always_on_top: true,
             recent_files: vec![
                 PathBuf::from("/var/log/app.log"),
                 PathBuf::from(r"C:\logs\service.txt"),
@@ -173,6 +174,7 @@ mod tests {
                     path: PathBuf::from("/var/log/app.log"),
                     encoding: Some("UTF-8".into()),
                     title: Some("App log".into()),
+                    title_match_filename: false,
                     colors: ViewColors {
                         text: Some(HexColor([0x12, 0x34, 0x56])),
                         background: Some(HexColor([0xfa, 0xfb, 0xfc])),
@@ -210,6 +212,7 @@ mod tests {
                         text: Some(HexColor([0xff, 0xff, 0x00])),
                         background: Some(HexColor([0x00, 0x00, 0x80])),
                     },
+                    display_change_marker: true,
                     quick_keyword: "timeout".into(),
                     quick_highlight: true,
                     quick_highlight_color: Some(HexColor([0xff, 0xff, 0x00])),
@@ -232,6 +235,8 @@ mod tests {
                 intervals: ViewIntervals::default(),
                 keywords: Vec::new(),
                 bookmarks: BookmarkColors::default(),
+                title_match_filename: false,
+                display_change_marker: true,
             },
         }
     }

@@ -202,6 +202,8 @@ pub struct ViewDefaults {
     pub intervals: ViewIntervals,
     pub keywords: Vec<KeywordRule>,
     pub bookmarks: BookmarkColors,
+    pub title_match_filename: bool,
+    pub display_change_marker: bool,
 }
 
 impl Default for ViewDefaults {
@@ -212,29 +214,55 @@ impl Default for ViewDefaults {
             intervals: ViewIntervals::default(),
             keywords: crate::highlight::default_rules(),
             bookmarks: BookmarkColors::default(),
+            title_match_filename: false,
+            display_change_marker: true,
         }
     }
 }
 
 /// One tailed file/view and all of its per-view options (C# `TailFileConfig`).
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ViewConfig {
     pub path: PathBuf,
     /// Explicit encoding label; `None` auto-detects.
     pub encoding: Option<String>,
     pub title: Option<String>,
+    pub title_match_filename: bool,
     pub colors: ViewColors,
     pub font: FontConfig,
     pub intervals: ViewIntervals,
     pub keywords: Vec<KeywordRule>,
     pub bookmarks: BookmarkColors,
+    pub display_change_marker: bool,
     /// Quick keyword bar state (C# `TailFileConfig` quick keyword fields).
     pub quick_keyword: String,
     pub quick_highlight: bool,
     pub quick_highlight_color: Option<HexColor>,
     pub quick_filter: bool,
     pub quick_inverse: bool,
+}
+
+impl Default for ViewConfig {
+    fn default() -> Self {
+        Self {
+            path: PathBuf::new(),
+            encoding: None,
+            title: None,
+            title_match_filename: false,
+            colors: ViewColors::default(),
+            font: FontConfig::default(),
+            intervals: ViewIntervals::default(),
+            keywords: Vec::new(),
+            bookmarks: BookmarkColors::default(),
+            display_change_marker: true,
+            quick_keyword: String::new(),
+            quick_highlight: false,
+            quick_highlight_color: None,
+            quick_filter: false,
+            quick_inverse: false,
+        }
+    }
 }
 
 impl ViewConfig {
@@ -252,11 +280,13 @@ impl ViewConfig {
             path: path.into(),
             encoding: None,
             title: None,
+            title_match_filename: defaults.title_match_filename,
             colors: defaults.colors.clone(),
             font: defaults.font.clone(),
             intervals: defaults.intervals,
             keywords: defaults.keywords.clone(),
             bookmarks: defaults.bookmarks.clone(),
+            display_change_marker: defaults.display_change_marker,
             quick_keyword: String::new(),
             quick_highlight: false,
             quick_highlight_color: None,
@@ -273,6 +303,8 @@ impl ViewConfig {
             intervals: self.intervals,
             keywords: self.keywords.clone(),
             bookmarks: self.bookmarks.clone(),
+            title_match_filename: self.title_match_filename,
+            display_change_marker: self.display_change_marker,
         }
     }
 
@@ -322,6 +354,7 @@ pub struct WindowState {
 pub struct AppSettings {
     pub theme: ThemeMode,
     pub window: WindowState,
+    pub always_on_top: bool,
     pub recent_files: Vec<PathBuf>,
     pub last_session: Option<SessionConfig>,
     pub defaults: ViewDefaults,

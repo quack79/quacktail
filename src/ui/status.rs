@@ -18,6 +18,10 @@ pub(crate) fn status_bar_ui(ui: &mut Ui, state: &mut UiState) {
     let Some(index) = state.active else {
         ui.horizontal(|ui| {
             ui.label("No file open");
+            if let Some(note) = &state.status_note {
+                ui.separator();
+                ui.label(note);
+            }
         });
         return;
     };
@@ -106,6 +110,10 @@ pub(crate) fn status_bar_ui(ui: &mut Ui, state: &mut UiState) {
             ui.separator();
             let color = ui.visuals().error_fg_color;
             ui.colored_label(color, error);
+        }
+        if let Some(note) = &state.status_note {
+            ui.separator();
+            ui.label(note);
         }
     });
 
