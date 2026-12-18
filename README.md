@@ -27,6 +27,21 @@ cargo run --release --bin genlog -- append logs/big-1gb.log --rate 1000 --durati
 Set `QUACKTAIL_TIMING=1` to print timing traces to stderr: process start to
 first frame, open time, indexing completion, and per-frame UI work.
 
+### Portable zip
+
+`scripts/package.ps1` builds the Windows x64 release and packages it as
+`dist/QuackTail-<version>-win-x64.zip` (flat archive: `QuackTail.exe`,
+`LICENSE`, `README.md`, `THIRD-PARTY-LICENSES.html`; nothing for other
+platforms) plus `dist/SHA256SUMS.txt` with the zip's lowercase SHA-256.
+Extract the zip to any folder and run `QuackTail.exe`; no installer is
+involved. `-Tag v<version>` also checks the tag matches `Cargo.toml` (the
+release workflow does this), and `-Exe <path>` packages an existing executable
+without calling cargo.
+
+```sh
+pwsh scripts/package.ps1 -Tag v1.0.0
+```
+
 ### Settings and portable mode
 
 Settings live in `%LOCALAPPDATA%\QuackTail\quacktail.json` on Windows,
@@ -38,6 +53,12 @@ in the `logs/` subfolder there (corrupt settings are moved aside to
 Portable mode: put an empty file named `portable` (or a `quacktail.json`)
 next to `QuackTail.exe`. Settings, sessions and logs then live in that folder
 instead of `%LOCALAPPDATA%\QuackTail`.
+
+The portable zip does not include the `portable` marker, so an extracted copy
+keeps settings in `%LOCALAPPDATA%\QuackTail` until you create the empty
+`portable` file (or a `quacktail.json`) next to `QuackTail.exe` in the
+extracted folder. With the marker the whole folder is self-contained and can
+be moved or deleted without leaving state behind.
 
 ### Keys and controls
 
@@ -208,6 +229,8 @@ src/engine/watch.rs notify watcher with batching, tests
 src/highlight.rs    keyword rules, tests
 src/search.rs       find forward/backward, background SearchJob, jump-to-line parsing, tests
 src/bin/genlog.rs   log generator and real-time appender
+scripts/package.ps1 portable Windows x64 zip (QuackTail-<version>-win-x64.zip) + SHA256SUMS.txt
+.github/workflows/  ci.yml (fmt/clippy/test on Linux+Windows) and release.yml (tag release)
 build.rs            Windows icon + VERSIONINFO resource embedding (no-op elsewhere)
 assets/icon/        QuackTail.ico (16-256 px), quacktail-16..256.png
 ```
@@ -218,6 +241,30 @@ Checks: `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
 x86_64-pc-windows-msvc` and `--target x86_64-unknown-linux-gnu`. Measured
 before/after comparisons in the table re-ran the pre-fix binary (`dc1ce86`) on
 the same Mac in the same session.
+
+## Releasing
+
+`.github/workflows/release.yml` builds the portable zip on `windows-latest`.
+On a `v*` tag pushed to `quack79/quacktail-rs` it:
+
+- fails the job unless the tag is exactly `v` plus the `version` in
+  `Cargo.toml` (e.g. `v1.0.0` for `version = "1.0.0"`), and
+- runs `scripts/package.ps1 -Tag <tag>` to build and package
+  `QuackTail-<version>-win-x64.zip` + `SHA256SUMS.txt`,
+- uploads both as workflow artifacts (`quacktail-<version>-win-x64`), and
+- creates a **draft** GitHub Release with the zip and `SHA256SUMS.txt`
+  attached; publishing the draft is a manual step.
+
+Dry run on a test tag: dispatch the workflow by hand; it validates the tag,
+builds, packages and uploads the artifacts, but creates no release.
+
+```sh
+gh workflow run release.yml -R quack79/quacktail-rs --ref main -f tag=v1.0.0
+gh run download -R quack79/quacktail-rs -n quacktail-1.0.0-win-x64
+```
+
+Dispatching with a mismatched tag (e.g. `-f tag=v0.9.9`) fails at the version
+check in `scripts/package.ps1`.
 
 ## Licence and credits
 
