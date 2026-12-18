@@ -343,6 +343,17 @@ impl UiState {
                     });
                 }
             }
+            let generation = tab.log.reload_generation();
+            let reset_baseline = was_indexing || tab.log.is_indexing();
+            let update =
+                tab.activity
+                    .sync(&tab.highlighter, &mut tab.log, generation, reset_baseline);
+            if update.alert {
+                tab.warning = active_tab != Some(index);
+            }
+            if update.counted || update.reset || update.alert {
+                ctx.request_repaint();
+            }
         }
         find::poll_search_jobs(&mut self.tabs);
         quickbar::poll_filters(&mut self.tabs);

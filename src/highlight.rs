@@ -294,6 +294,16 @@ impl Highlighter {
         self.rules.iter().any(|rule| rule.matches(line))
     }
 
+    /// Whether any rule asks for a window-title hit counter.
+    pub fn has_hit_counter(&self) -> bool {
+        self.rules.iter().any(|rule| rule.hit_counter)
+    }
+
+    /// Whether any rule asks for an alert highlight.
+    pub fn has_alert(&self) -> bool {
+        self.rules.iter().any(|rule| rule.alert)
+    }
+
     /// Legacy helper: whole-line foreground colour from the first matching
     /// colouring rule, or `None` when no rule matches or the line keeps the
     /// default text colour.
@@ -329,6 +339,119 @@ pub fn keyword_spans(
         );
     }
     spans
+}
+
+/// Outcome of one [`ActivityTracker::sync`] over appended lines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ActivityUpdate {
+    /// Current total hits after this sync.
+    pub hits: u32,
+    /// Whether at least one appended line incremented the hit counter.
+    pub counted: bool,
+    /// Whether at least one appended line matched an alert rule.
+    pub alert: bool,
+    /// The baseline was reset (initial load, indexing finished, reload or
+    /// truncation) and no old lines were counted.
+    pub reset: bool,
+}
+
+/// Tracks appended lines of one view for hit counters and alert markers.
+///
+/// The initial load is never counted: a baseline is recorded at open and
+/// refreshed without counting when indexing finishes or the file is reloaded
+/// (rotation/truncation). Later appends are matched against the rules and
+/// increment the counter at most once per line (merged matching rules, as in
+/// C# `MatchesKeyword`).
+#[derive(Debug, Default)]
+pub struct ActivityTracker {
+    baseline: Option<(u64, usize)>,
+    hits: u32,
+}
+
+impl ActivityTracker {
+    /// Creates a tracker whose baseline is `line_count` at `generation`.
+    pub fn new(generation: u64, line_count: usize) -> Self {
+        Self {
+            baseline: Some((generation, line_count)),
+            hits: 0,
+        }
+    }
+
+    pub fn hits(&self) -> u32 {
+        self.hits
+    }
+
+    /// Resets the counter and baseline without counting anything.
+    pub fn reset(&mut self) {
+        self.baseline = None;
+        self.hits = 0;
+    }
+
+    /// Syncs against `log` after polling it. `reset_baseline` is true while the
+    /// file is still indexing or right when indexing finishes (the initial
+    /// load must not count), and also discards old hits.
+    pub fn sync(
+        &mut self,
+        highlighter: &Highlighter,
+        log: &mut crate::engine::LogFile,
+        reload_generation: u64,
+        reset_baseline: bool,
+    ) -> ActivityUpdate {
+        let line_count = log.line_count();
+        if reset_baseline {
+            self.baseline = Some((reload_generation, line_count));
+            self.hits = 0;
+            return ActivityUpdate {
+                reset: true,
+                ..ActivityUpdate::default()
+            };
+        }
+        let Some((baseline_generation, baseline_lines)) = self.baseline else {
+            self.baseline = Some((reload_generation, line_count));
+            return ActivityUpdate {
+                hits: self.hits,
+                reset: true,
+                ..ActivityUpdate::default()
+            };
+        };
+        if baseline_generation != reload_generation || line_count < baseline_lines {
+            self.baseline = Some((reload_generation, line_count));
+            self.hits = 0;
+            return ActivityUpdate {
+                reset: true,
+                ..ActivityUpdate::default()
+            };
+        }
+        if line_count == baseline_lines {
+            return ActivityUpdate {
+                hits: self.hits,
+                ..ActivityUpdate::default()
+            };
+        }
+
+        let start = baseline_lines;
+        let count = line_count - start;
+        let lines = log.lines(start, count);
+        let mut counted = false;
+        let mut alert = false;
+        for line in &lines {
+            let activity = highlighter.activity(line);
+            if activity.hit_counter {
+                counted = true;
+                self.hits = self.hits.saturating_add(1);
+            }
+            alert |= activity.alert;
+        }
+        // If the reader returned fewer lines than requested, keep the
+        // baseline at the last line actually inspected.
+        self.baseline = Some((reload_generation, start + lines.len()));
+        ActivityUpdate {
+            hits: self.hits,
+            counted,
+            alert,
+            reset: false,
+        }
+    }
 }
 
 /// Whether `line` contains `text` (optionally case-sensitive).
@@ -652,6 +775,102 @@ mod tests {
         assert!(hit.hit_counter);
         assert!(!hit.alert);
         assert_eq!(hit.style, LineStyle::default());
+    }
+
+    #[test]
+    fn activity_tracker_counts_only_appended_lines() {
+        use crate::config::KeywordRule;
+        use std::fs;
+        use std::path::PathBuf;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "quacktail_activity_test_{}_{}",
+            std::process::id(),
+            id
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path: PathBuf = dir.join("activity.log");
+        fs::write(&path, "ERROR old\nplain\n").unwrap();
+        let mut log = crate::engine::LogFile::open(&path).unwrap();
+        let highlighter = Highlighter::new(&[
+            KeywordRule {
+                keyword: "ERROR".into(),
+                log_hit_counter: true,
+                alert_highlight: Some(true),
+                ..KeywordRule::default()
+            },
+            KeywordRule {
+                keyword: "BANG".into(),
+                log_hit_counter: true,
+                text_coloring: Some(false),
+                alert_highlight: Some(false),
+                ..KeywordRule::default()
+            },
+        ]);
+        assert!(highlighter.has_hit_counter());
+        assert!(highlighter.has_alert());
+        let generation = log.reload_generation();
+        let mut tracker = ActivityTracker::new(generation, log.line_count());
+        let update = tracker.sync(&highlighter, &mut log, generation, false);
+        assert_eq!(update.hits, 0);
+        assert!(!update.counted);
+        assert!(!update.alert);
+        assert_eq!(
+            tracker.sync(&highlighter, &mut log, generation, false).hits,
+            0
+        );
+
+        // Append one line matching both rules: one increment (rules merge).
+        {
+            use std::io::Write;
+            let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+            writeln!(file, "ERROR BANG").unwrap();
+        }
+        log.poll();
+        let update = tracker.sync(&highlighter, &mut log, generation, false);
+        assert!(update.counted);
+        assert!(update.alert);
+        assert_eq!(update.hits, 1);
+        assert_eq!(tracker.hits(), 1);
+
+        // Append a plain line: no change.
+        {
+            use std::io::Write;
+            let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+            writeln!(file, "still plain").unwrap();
+        }
+        log.poll();
+        let update = tracker.sync(&highlighter, &mut log, generation, false);
+        assert!(!update.counted);
+        assert!(!update.alert);
+        assert_eq!(update.hits, 1);
+
+        // Append alert-only line (counter rule text coloring off still counts).
+        {
+            use std::io::Write;
+            let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+            writeln!(file, "BANG").unwrap();
+        }
+        log.poll();
+        let update = tracker.sync(&highlighter, &mut log, generation, false);
+        assert!(update.counted);
+        assert_eq!(update.hits, 2);
+
+        // Reset baseline (initial load / rotation): hits clear without counting.
+        let update = tracker.sync(&highlighter, &mut log, generation + 1, true);
+        assert!(update.reset);
+        assert_eq!(update.hits, 0);
+        assert_eq!(tracker.hits(), 0);
+
+        // Truncation: generation change or shorter file resets and counts none.
+        tracker.baseline = Some((generation + 1, 100));
+        let update = tracker.sync(&highlighter, &mut log, generation + 1, false);
+        assert!(update.reset);
+        assert_eq!(update.hits, 0);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

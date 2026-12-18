@@ -14,7 +14,7 @@ use crate::config::{LayoutMode, ViewConfig, ViewDefaults};
 use crate::engine::watch::LogWatcher;
 use crate::engine::LogFile;
 use crate::filter::FilterIndex;
-use crate::highlight::Highlighter;
+use crate::highlight::{ActivityTracker, Highlighter};
 use crate::ui::find::FindState;
 use crate::ui::view::ViewState;
 use crate::ui::UiState;
@@ -65,6 +65,8 @@ pub struct Tab {
     pub(crate) filter: Option<FilterIndex>,
     /// Last quick-filter start error (for example while the file indexes).
     pub(crate) filter_error: Option<String>,
+    /// Appended-line tracker for hit counters and alert markers.
+    pub(crate) activity: ActivityTracker,
 }
 
 impl Tab {
@@ -76,6 +78,7 @@ impl Tab {
         config: ViewConfig,
     ) -> Self {
         let watch_generation = log.reload_generation();
+        let activity = ActivityTracker::new(watch_generation, log.line_count());
         let highlighter = Highlighter::new(&config.keywords);
         Self {
             id,
@@ -91,6 +94,7 @@ impl Tab {
             warning: false,
             filter: None,
             filter_error: None,
+            activity,
         }
     }
 
@@ -108,6 +112,16 @@ impl Tab {
             .map(str::trim)
             .filter(|title| !title.is_empty())
             .map_or(file_name, str::to_owned)
+    }
+
+    /// Tab label: display name plus ` Hits=N` when a rule counts hits.
+    pub(crate) fn display_tab_title(&self) -> String {
+        let name = self.display_name();
+        if self.highlighter.has_hit_counter() {
+            format!("{name} Hits={}", self.activity.hits())
+        } else {
+            name
+        }
     }
 }
 
@@ -293,6 +307,7 @@ impl UiState {
             self.active = Some(new_active);
             if let Some(tab) = self.tabs.get_mut(new_active) {
                 tab.unread = false;
+                tab.warning = false;
             }
         }
     }
@@ -314,13 +329,15 @@ impl UiState {
         self.active = Some(0);
         if let Some(tab) = self.tabs.first_mut() {
             tab.unread = false;
+            tab.warning = false;
         }
     }
 
-    /// Activates the tab at `index` and clears its unread marker.
+    /// Activates the tab at `index` and clears its unread/alert markers.
     pub(crate) fn activate_tab(&mut self, index: usize) {
         if let Some(tab) = self.tabs.get_mut(index) {
             tab.unread = false;
+            tab.warning = false;
             self.active = Some(index);
         }
     }
@@ -443,7 +460,7 @@ pub(crate) fn tab_bar_ui(ui: &mut Ui, state: &mut UiState) {
             ui.horizontal(|ui| {
                 for (index, tab) in state.tabs.iter().enumerate() {
                     let selected = active == Some(index);
-                    let name = tab.display_name();
+                    let name = tab.display_tab_title();
                     let path = tab.path.clone();
                     let label = ui
                         .selectable_label(selected, name)
