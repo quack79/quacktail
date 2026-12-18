@@ -23,9 +23,12 @@ const SEARCH_REPAINT_INTERVAL: Duration = Duration::from_millis(50);
 /// Only repaint periodically while the background index runs (progress updates).
 const INDEXING_REPAINT_INTERVAL: Duration = Duration::from_millis(100);
 /// Fallback poll cadence while a tab follows or indexes (network drives etc.).
-const FOLLOW_FALLBACK_INTERVAL: Duration = Duration::from_secs(1);
+const FOLLOW_FALLBACK_INTERVAL: Duration = Duration::from_secs(2);
 /// Fallback poll cadence while tabs exist but none follow or index (rotation).
 const IDLE_FALLBACK_INTERVAL: Duration = Duration::from_secs(5);
+/// egui schedules delayed repaints slightly early (it subtracts the predicted
+/// frame time), so treat the fallback deadline as due within this slack.
+const FALLBACK_TIMING_SLACK: Duration = Duration::from_millis(50);
 /// Cached row galleys are rebuilt after this many rendered frames as an atlas
 /// safety net.
 const ROW_CACHE_MAX_AGE: u64 = 120;
@@ -115,10 +118,8 @@ struct RowMeta {
 
 struct CachedRow {
     line: String,
-    color: Color32,
-    number_galley: Option<Arc<Galley>>,
-    text_galley: Arc<Galley>,
-    widget_label: String,
+    /// Line number (gutter colour) and truncated log text in one laid-out galley.
+    galley: Arc<Galley>,
 }
 
 #[derive(Default)]
@@ -169,6 +170,8 @@ struct Tab {
     path: PathBuf,
     log: LogFile,
     watcher: Option<LogWatcher>,
+    /// `LogFile::reload_generation()` the current watcher was armed for.
+    watch_generation: u64,
     follow: bool,
     /// False after the user explicitly turned Follow off; prevents scroll-to-bottom
     /// from silently turning it back on.
@@ -183,11 +186,13 @@ struct Tab {
 
 impl Tab {
     fn new(id: u64, path: PathBuf, log: LogFile, watcher: Option<LogWatcher>) -> Self {
+        let watch_generation = log.reload_generation();
         Self {
             id,
             path,
             log,
             watcher,
+            watch_generation,
             follow: true,
             auto_resume: true,
             highlight_row: None,
@@ -323,15 +328,7 @@ impl QuacktailApp {
             Ok(log) => {
                 self.next_tab_id += 1;
                 let id = self.next_tab_id;
-                let ctx = self.ctx.clone();
-                let watcher = LogWatcher::new(&path, move |delay| {
-                    if delay.is_zero() {
-                        ctx.request_repaint();
-                    } else {
-                        ctx.request_repaint_after(delay);
-                    }
-                })
-                .ok();
+                let watcher = create_log_watcher(&path, &self.ctx);
                 self.tabs.push(Tab::new(id, path, log, watcher));
                 self.active = Some(self.tabs.len() - 1);
                 self.open_error = None;
@@ -825,6 +822,13 @@ impl QuacktailApp {
         let char_width = if char_width > 0.5 { char_width } else { 7.5 };
         let digits = line_count.max(1).to_string().len();
         let gutter_width = (digits as f32 * char_width + 16.0).max(44.0);
+        // Width of the number + one space prefix when numbers are drawn in the
+        // same monospace galley as the line text.
+        let number_prefix_width = if show_line_numbers {
+            (digits + 1) as f32 * char_width
+        } else {
+            0.0
+        };
 
         let dark_mode = ui.visuals().dark_mode;
         let default_text_color = ui.visuals().text_color();
@@ -876,33 +880,31 @@ impl QuacktailApp {
                                 .map_or(default_text_color, |rgb| {
                                     Color32::from_rgb(rgb[0], rgb[1], rgb[2])
                                 });
-                            let number_galley = if show_line_numbers {
-                                let number = (row + 1).to_string();
-                                Some(ui.ctx().fonts_mut(|fonts| {
-                                    fonts.layout_no_wrap(number, font_id.clone(), gutter_color)
-                                }))
-                            } else {
-                                None
-                            };
-                            let widget_label = if show_line_numbers {
-                                format!("Line {}: {}", format_thousands(row + 1), line)
-                            } else {
-                                line.clone()
-                            };
-                            let shown = truncate_to_chars(&line, max_chars).to_owned();
-                            let text_galley = ui.ctx().fonts_mut(|fonts| {
-                                fonts.layout_no_wrap(shown, font_id.clone(), color)
-                            });
-                            row_cache.rows.insert(
-                                row,
-                                CachedRow {
-                                    line,
+                            let mut job = egui::text::LayoutJob::default();
+                            if show_line_numbers {
+                                let number = format!("{:>width$} ", row + 1, width = digits);
+                                job.append(
+                                    &number,
+                                    0.0,
+                                    egui::TextFormat {
+                                        font_id: font_id.clone(),
+                                        color: gutter_color,
+                                        ..Default::default()
+                                    },
+                                );
+                            }
+                            let shown = truncate_to_chars(&line, max_chars);
+                            job.append(
+                                shown,
+                                0.0,
+                                egui::TextFormat {
+                                    font_id: font_id.clone(),
                                     color,
-                                    number_galley,
-                                    text_galley,
-                                    widget_label,
+                                    ..Default::default()
                                 },
                             );
+                            let galley = ui.ctx().fonts_mut(|fonts| fonts.layout_job(job));
+                            row_cache.rows.insert(row, CachedRow { line, galley });
                         }
                         let cached = row_cache
                             .rows
@@ -911,11 +913,12 @@ impl QuacktailApp {
                         // Only rows laid out by show_rows (the visible window) get an
                         // AccessKit node: the full 10M-row log is never exposed.
                         response.widget_info(|| {
-                            egui::WidgetInfo::labeled(
-                                egui::WidgetType::Label,
-                                true,
-                                cached.widget_label.clone(),
-                            )
+                            let label = if show_line_numbers {
+                                format!("Line {}: {}", format_thousands(row + 1), cached.line)
+                            } else {
+                                cached.line.clone()
+                            };
+                            egui::WidgetInfo::labeled(egui::WidgetType::Label, true, label)
                         });
                         if hit_row == Some(row) {
                             ui.painter().rect_filled(rect, 0.0, hit_background);
@@ -923,24 +926,18 @@ impl QuacktailApp {
 
                         let row_painter =
                             ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
-                        if let Some(number_galley) = &cached.number_galley {
-                            let position =
-                                egui::pos2(rect.left() + gutter_width - 6.0, rect.center().y);
-                            let aligned =
-                                Align2::RIGHT_CENTER.anchor_size(position, number_galley.size());
-                            row_painter.galley(
-                                aligned.min,
-                                Arc::clone(number_galley),
-                                gutter_color,
-                            );
-                        }
-                        let position = egui::pos2(rect.left() + gutter_width, rect.center().y);
+                        let text_x = if show_line_numbers {
+                            rect.left() + gutter_width - number_prefix_width
+                        } else {
+                            rect.left() + gutter_width
+                        };
+                        let position = egui::pos2(text_x, rect.center().y);
                         let aligned =
-                            Align2::LEFT_CENTER.anchor_size(position, cached.text_galley.size());
+                            Align2::LEFT_CENTER.anchor_size(position, cached.galley.size());
                         row_painter.galley(
                             aligned.min,
-                            Arc::clone(&cached.text_galley),
-                            cached.color,
+                            Arc::clone(&cached.galley),
+                            default_text_color,
                         );
                     }
                 })
@@ -1179,11 +1176,13 @@ impl eframe::App for QuacktailApp {
             IDLE_FALLBACK_INTERVAL
         };
         let fallback_due = !self.tabs.is_empty()
-            && now.saturating_duration_since(self.last_fallback_poll) >= fallback_interval;
+            && now.saturating_duration_since(self.last_fallback_poll) + FALLBACK_TIMING_SLACK
+                >= fallback_interval;
         if fallback_due {
             self.last_fallback_poll = now;
         }
 
+        let watch_ctx = self.ctx.clone();
         for tab in &mut self.tabs {
             let was_indexing = tab.log.is_indexing();
             let preview_rows = tab.log.line_count();
@@ -1195,6 +1194,13 @@ impl eframe::App for QuacktailApp {
                 continue;
             }
             if tab.log.poll() {
+                // Re-arm the watcher after rotation/truncation reload: on macOS the
+                // kqueue file watch follows the old inode until replaced.
+                let generation = tab.log.reload_generation();
+                if generation != tab.watch_generation {
+                    tab.watch_generation = generation;
+                    tab.watcher = create_log_watcher(&tab.path, &watch_ctx);
+                }
                 let line_count = tab.log.line_count();
                 if line_count < preview_rows || (was_indexing && !tab.log.is_indexing()) {
                     tab.row_cache.clear();
@@ -1243,8 +1249,10 @@ impl eframe::App for QuacktailApp {
                 } else {
                     IDLE_FALLBACK_INTERVAL
                 };
-                let elapsed = Instant::now().saturating_duration_since(self.last_fallback_poll);
-                ctx.request_repaint_after(interval.saturating_sub(elapsed));
+                // Do not count down the remaining time here: egui subtracts the
+                // predicted frame time from the delay, so a countdown would fire
+                // zero-delay repaints in a burst just before the deadline.
+                ctx.request_repaint_after(interval);
             }
         }
 
@@ -1471,6 +1479,20 @@ impl TimingState {
             );
         }
     }
+}
+
+/// Creates a file watcher for `path` that wakes the egui event loop when the log
+/// changes (immediately when possible, or at the next 200 ms batch slot).
+fn create_log_watcher(path: &std::path::Path, ctx: &egui::Context) -> Option<LogWatcher> {
+    let ctx = ctx.clone();
+    LogWatcher::new(path, move |delay| {
+        if delay.is_zero() {
+            ctx.request_repaint();
+        } else {
+            ctx.request_repaint_after(delay);
+        }
+    })
+    .ok()
 }
 
 fn open_find(tab: &mut Tab) {

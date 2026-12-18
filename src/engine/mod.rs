@@ -85,6 +85,9 @@ pub struct LogFile {
     identity: Handle,
     error: Option<String>,
     content: Content,
+    /// Incremented each time the content is reloaded from disk (rotation,
+    /// truncation, replacement, recovery).
+    reloads: u64,
 }
 
 enum Content {
@@ -198,7 +201,14 @@ impl LogFile {
             identity: loaded.identity,
             error: None,
             content: loaded.content,
+            reloads: 0,
         }
+    }
+
+    /// Counter bumped whenever the file is reloaded from disk. Watchers can use
+    /// it to re-arm after rotation/replacement.
+    pub fn reload_generation(&self) -> u64 {
+        self.reloads
     }
 
     /// Returns an independent reader over the content currently indexed by this
@@ -239,6 +249,7 @@ impl LogFile {
             identity,
             error: None,
             content,
+            reloads: 0,
         })
     }
 
@@ -579,6 +590,7 @@ impl LogFile {
         self.identity = loaded.identity;
         self.content = loaded.content;
         self.error = None;
+        self.reloads = self.reloads.wrapping_add(1);
     }
 
     fn reload_sync_inner(&mut self) -> Result<(), String> {

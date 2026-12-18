@@ -17,8 +17,9 @@ use std::time::{Duration, Instant};
 
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
-/// Minimum time between immediate wakeups while events keep arriving.
-pub const BATCH_INTERVAL: Duration = Duration::from_millis(100);
+/// Minimum time between wakeups while events keep arriving (bursts of appends are
+/// batched into at most ~5 updates/s).
+pub const BATCH_INTERVAL: Duration = Duration::from_millis(200);
 
 /// Watches one log file for changes and wakes the UI when it may need to poll.
 pub struct LogWatcher {
@@ -27,7 +28,8 @@ pub struct LogWatcher {
 }
 
 impl LogWatcher {
-    /// Starts watching the parent directory of `path`.
+    /// Starts watching `path` (on macOS, where notify uses kqueue) and its
+    /// parent directory.
     ///
     /// `wake` is invoked with `Duration::ZERO` for an immediate repaint, or with
     /// a non-zero delay until the next coalesced wake slot. It must return
@@ -49,7 +51,7 @@ impl LogWatcher {
         };
 
         let pending = Arc::new(AtomicBool::new(false));
-        let scheduler = Arc::new(WakeScheduler::default());
+        let scheduler = Arc::new(Mutex::new(WakeScheduler::default()));
         let wake = Arc::new(wake);
 
         let callback_pending = Arc::clone(&pending);
@@ -66,13 +68,25 @@ impl LogWatcher {
                 return;
             }
             callback_pending.store(true, Ordering::Release);
-            let delay = callback_scheduler.next_delay(Instant::now());
-            callback_wake(delay);
+            let delay = callback_scheduler
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .next_delay(Instant::now());
+            if let Some(delay) = delay {
+                callback_wake(delay);
+            }
         })
         .map_err(|err| format!("watch {}: {err}", watch_dir.display()))?;
         watcher
             .watch(&watch_dir, RecursiveMode::NonRecursive)
             .map_err(|err| format!("watch {}: {err}", watch_dir.display()))?;
+        // On macOS notify uses kqueue: the directory watch sees rotation and
+        // replacement, while a direct file watch reports writes appended through
+        // a still-open file handle (which FSEvents only reports on close).
+        #[cfg(target_os = "macos")]
+        watcher
+            .watch(path, RecursiveMode::NonRecursive)
+            .map_err(|err| format!("watch {}: {err}", path.display()))?;
 
         Ok(LogWatcher {
             watcher: Some(watcher),
@@ -103,30 +117,46 @@ impl Drop for LogWatcher {
 
 #[derive(Default)]
 struct WakeScheduler {
-    last_wake: Mutex<Option<Instant>>,
+    /// Planned time of the next batch wake (or `None` before the first event).
+    next_slot: Option<Instant>,
+    /// Whether a delayed wake has already been requested for `next_slot`.
+    wake_scheduled: bool,
 }
 
 impl WakeScheduler {
-    /// Returns the delay for this wake (zero means wake immediately) and advances
-    /// the batch slot when an immediate wake is granted.
-    fn next_delay(&self, now: Instant) -> Duration {
-        let mut last = self
-            .last_wake
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        match *last {
-            Some(previous) => {
-                let elapsed = now.saturating_duration_since(previous);
-                if elapsed >= BATCH_INTERVAL {
-                    *last = Some(now);
-                    Duration::ZERO
+    /// Returns `Some(delay)` when the event should request a wake (`ZERO` for an
+    /// immediate repaint, otherwise a delayed repaint at the next batch slot), or
+    /// `None` when this event is coalesced into a wake that is already requested.
+    ///
+    /// At most one wake is requested per `BATCH_INTERVAL`, so bursts never turn
+    /// into more than ~5 frames/s.
+    fn next_delay(&mut self, now: Instant) -> Option<Duration> {
+        match self.next_slot {
+            None => {
+                self.next_slot = Some(now + BATCH_INTERVAL);
+                self.wake_scheduled = false;
+                Some(Duration::ZERO)
+            }
+            Some(slot) if now < slot => {
+                if self.wake_scheduled {
+                    None
                 } else {
-                    BATCH_INTERVAL - elapsed
+                    self.wake_scheduled = true;
+                    Some(slot - now)
                 }
             }
-            None => {
-                *last = Some(now);
-                Duration::ZERO
+            Some(slot) => {
+                let next = slot + BATCH_INTERVAL;
+                if now >= next {
+                    // Idle for at least a full batch: wake immediately.
+                    self.next_slot = Some(now + BATCH_INTERVAL);
+                    self.wake_scheduled = false;
+                    Some(Duration::ZERO)
+                } else {
+                    self.next_slot = Some(next);
+                    self.wake_scheduled = true;
+                    Some(next - now)
+                }
             }
         }
     }
@@ -242,6 +272,35 @@ mod tests {
     }
 
     #[test]
+    fn watcher_wakes_on_append_while_file_stays_open() {
+        let dir = TempDir::new("append-open");
+        let path = dir.file("app.log");
+        fs::write(&path, "one\n").unwrap();
+        let mut log = LogFile::open(&path).unwrap();
+
+        let (tx, rx) = mpsc::channel();
+        let watcher = LogWatcher::new(&path, move |delay| {
+            let _ = tx.send(delay);
+        })
+        .unwrap();
+        settle();
+
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(file, "two").unwrap();
+        file.flush().unwrap();
+
+        let delay = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("append through an open file handle should wake the watcher");
+        assert_eq!(delay, Duration::ZERO);
+        assert!(watcher.take_pending());
+        assert!(log.poll());
+        assert_eq!(log.line_count(), 2);
+        assert_eq!(log.lines(0, 2), vec!["one", "two"]);
+        drop(file);
+    }
+
+    #[test]
     fn watcher_wakes_on_rotation_and_poll_reloads() {
         let dir = TempDir::new("rotate");
         let path = dir.file("app.log");
@@ -276,23 +335,38 @@ mod tests {
 
     #[test]
     fn scheduler_coalesces_bursts_into_batch_slots() {
-        let scheduler = WakeScheduler::default();
+        let mut scheduler = WakeScheduler::default();
         let start = Instant::now();
 
-        assert_eq!(scheduler.next_delay(start), Duration::ZERO);
+        // First event after idle wakes immediately and opens a batch slot.
+        assert_eq!(scheduler.next_delay(start), Some(Duration::ZERO));
+        // Burst events schedule one delayed wake for the slot, then coalesce.
         assert_eq!(
             scheduler.next_delay(start + Duration::from_millis(10)),
-            Duration::from_millis(90)
+            Some(BATCH_INTERVAL - Duration::from_millis(10))
         );
         assert_eq!(
-            scheduler.next_delay(start + Duration::from_millis(60)),
-            Duration::from_millis(40)
+            scheduler.next_delay(start + Duration::from_millis(20)),
+            None
         );
-        // At the next slot an immediate wake is granted and the slot resets.
-        assert_eq!(scheduler.next_delay(start + BATCH_INTERVAL), Duration::ZERO);
+        // At the slot, the previous delayed wake fires; the next event schedules
+        // the following slot instead of requesting a duplicate immediate wake.
+        assert_eq!(
+            scheduler.next_delay(start + BATCH_INTERVAL),
+            Some(BATCH_INTERVAL)
+        );
         assert_eq!(
             scheduler.next_delay(start + BATCH_INTERVAL + Duration::from_millis(25)),
-            Duration::from_millis(75)
+            None
+        );
+        assert_eq!(
+            scheduler.next_delay(start + BATCH_INTERVAL * 2),
+            Some(BATCH_INTERVAL)
+        );
+        // After a quiet period a new event wakes immediately again.
+        assert_eq!(
+            scheduler.next_delay(start + BATCH_INTERVAL * 10),
+            Some(Duration::ZERO)
         );
     }
 
