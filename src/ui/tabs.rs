@@ -10,8 +10,10 @@ use std::time::Instant;
 use eframe::egui::{self, Key, Modifiers, Ui};
 
 use crate::actions::{Action, ActionId, ActionRegistry, Menu, MenuPlacement, Shortcut};
+use crate::config::{ViewConfig, ViewDefaults};
 use crate::engine::watch::LogWatcher;
 use crate::engine::LogFile;
+use crate::highlight::Highlighter;
 use crate::ui::find::FindState;
 use crate::ui::view::ViewState;
 use crate::ui::UiState;
@@ -49,11 +51,23 @@ pub struct Tab {
     pub(crate) view: ViewState,
     /// Find and go-to bar state.
     pub(crate) find: FindState,
+    /// Per-view options (keyword rules, colours, font, intervals) saved in
+    /// sessions; filled from the saved defaults for new views.
+    pub(crate) config: ViewConfig,
+    /// Compiled highlighting rules for this view (rebuilt on rule edits).
+    pub(crate) highlighter: Highlighter,
 }
 
 impl Tab {
-    fn new(id: u64, path: PathBuf, log: LogFile, watcher: Option<LogWatcher>) -> Self {
+    fn new(
+        id: u64,
+        path: PathBuf,
+        log: LogFile,
+        watcher: Option<LogWatcher>,
+        config: ViewConfig,
+    ) -> Self {
         let watch_generation = log.reload_generation();
+        let highlighter = Highlighter::new(&config.keywords);
         Self {
             id,
             path,
@@ -62,6 +76,8 @@ impl Tab {
             watch_generation,
             view: ViewState::new(),
             find: FindState::default(),
+            config,
+            highlighter,
         }
     }
 
@@ -137,7 +153,8 @@ impl UiState {
                 self.next_tab_id += 1;
                 let id = self.next_tab_id;
                 let watcher = create_log_watcher(&path, &self.ctx);
-                self.tabs.push(Tab::new(id, path, log, watcher));
+                let config = ViewConfig::with_defaults(&path, &ViewDefaults::default());
+                self.tabs.push(Tab::new(id, path, log, watcher, config));
                 self.active = Some(self.tabs.len() - 1);
                 self.open_error = None;
                 self.ctx.request_repaint();

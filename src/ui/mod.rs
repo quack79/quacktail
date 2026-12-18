@@ -15,6 +15,7 @@
 
 pub mod about;
 pub mod find;
+pub mod highlight_dialog;
 pub mod menu;
 pub mod status;
 pub mod tabs;
@@ -28,7 +29,6 @@ use eframe::egui::{self, Ui};
 
 use crate::actions::{ActionId, ActionRegistry};
 use crate::engine::watch::LogWatcher;
-use crate::highlight::{self, HighlightRule, Highlighter};
 
 /// Only repaint periodically while the background index runs (progress updates).
 const INDEXING_REPAINT_INTERVAL: Duration = Duration::from_millis(100);
@@ -142,10 +142,8 @@ pub struct UiState {
     pub(crate) active: Option<usize>,
     pub(crate) next_tab_id: u64,
     pub(crate) theme: Theme,
-    pub(crate) highlighter: Highlighter,
-    pub(crate) rules: Vec<HighlightRule>,
-    pub(crate) rule_errors: Vec<Option<String>>,
     pub(crate) show_highlight_editor: bool,
+    pub(crate) highlight_dialog: highlight_dialog::DialogState,
     pub(crate) open_error: Option<String>,
     pub(crate) timing: Option<TimingState>,
     pub(crate) open_dialog: Option<tabs::OpenDialog>,
@@ -162,13 +160,6 @@ impl UiState {
             .and_then(|value| Theme::from_storage(&value))
             .unwrap_or(Theme::Dark);
         theme.apply(&cc.egui_ctx);
-
-        let rules = HighlightRule::defaults();
-        let rule_errors = rules
-            .iter()
-            .map(|rule| highlight::validate_rule(rule).err())
-            .collect();
-        let highlighter = Highlighter::new(&rules);
 
         let mut actions = ActionRegistry::new();
         menu::register(&mut actions);
@@ -187,10 +178,8 @@ impl UiState {
             active: None,
             next_tab_id: 0,
             theme,
-            highlighter,
-            rules,
-            rule_errors,
             show_highlight_editor: false,
+            highlight_dialog: highlight_dialog::DialogState::default(),
             open_error: None,
             timing: None,
             open_dialog: None,
@@ -425,7 +414,7 @@ impl UiState {
         });
 
         if self.show_highlight_editor {
-            view::highlight_window(self, &ctx);
+            highlight_dialog::window(self, &ctx);
         }
         about::window(&ctx);
         crate::platform::update::window(&ctx);

@@ -1,70 +1,123 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Keyword highlighting: text or regex rules mapped to a line colour.
+//! Keyword highlighting: ordered rules over log lines.
 //!
-//! Contract (do not change without updating `src/app.rs`):
-//! - Rules are evaluated in order; the first enabled matching rule wins.
-//! - `color: None` means "normal/default text colour" (no colour override).
-//! - Text rules honour `case_sensitive`. Regex rules are compiled with the `regex`
-//!   crate; `case_sensitive == false` adds the `(?i)` flag. Invalid patterns are
-//!   rejected by `validate_rule` and ignored by `Highlighter`.
+//! The rule model is [`crate::config::KeywordRule`] so rules serialize directly
+//! into `ViewConfig::keywords` / `ViewDefaults::keywords` and sessions.
+//!
+//! Contract for the view (F12R):
+//! - Rules are evaluated in order; the first matching rule with text colouring
+//!   enabled decides the colours. Alert and hit-counter flags are collected
+//!   from every matching rule.
+//! - `spans(line)` returns the coloured ranges of a keyword-only rule, with
+//!   byte offsets into `line` and adjacent/overlapping matches merged.
+//! - `line_style(line)` returns whole-line colours and the left-edge marker.
+//! - `highlight(line)` computes both in one pass for the row cache.
+//! - `color_for(line)` is the legacy whole-line text colour helper.
+
+use std::ops::Range;
 
 use regex::{Regex, RegexBuilder};
 
-/// RGB colour for a highlighted line; `None` = default text colour.
+use crate::config::{HexColor, KeywordRule};
+
+/// RGB colour used by the highlighter/UI.
 pub type Rgb = [u8; 3];
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HighlightRule {
-    pub pattern: String,
-    pub is_regex: bool,
-    pub case_sensitive: bool,
-    /// Foreground colour for matching lines; `None` keeps the normal text colour.
-    pub color: Option<Rgb>,
-    pub enabled: bool,
-}
-
-impl HighlightRule {
-    /// `ERROR` red, `WARN` amber, `INFO` normal, in that order.
-    pub fn defaults() -> Vec<HighlightRule> {
-        vec![
-            HighlightRule {
-                pattern: "ERROR".to_string(),
-                is_regex: false,
-                case_sensitive: true,
-                color: Some(ERROR_RGB),
-                enabled: true,
-            },
-            HighlightRule {
-                pattern: "WARN".to_string(),
-                is_regex: false,
-                case_sensitive: true,
-                color: Some(WARN_RGB),
-                enabled: true,
-            },
-            HighlightRule {
-                pattern: "INFO".to_string(),
-                is_regex: false,
-                case_sensitive: true,
-                color: INFO_RGB,
-                enabled: true,
-            },
-        ]
-    }
-}
-
-/// Default RGB values used by the built-in rules (also usable for the UI colour picker).
+/// Default RGB values used by the built-in rules.
 pub const ERROR_RGB: Rgb = [239, 83, 80];
 pub const WARN_RGB: Rgb = [255, 179, 0];
 pub const INFO_RGB: Option<Rgb> = None;
+/// Marker colour for alert rules that set no explicit colour.
+pub const ALERT_RGB: Rgb = [239, 83, 80];
 
-/// Returns `Ok(())` when the rule can never fail at match time (non-empty text, or a
-/// regex that compiles), otherwise a short user-facing error message.
-pub fn validate_rule(rule: &HighlightRule) -> Result<(), String> {
-    if rule.pattern.is_empty() {
-        return Err("Pattern must not be empty".to_string());
+/// Built-in rules for new views (also the default `ViewDefaults::keywords`).
+///
+/// `ERROR` red, `WARN` amber, `INFO` normal, in that order, colouring the whole
+/// line's text; all other colouring flags stay off.
+pub fn default_rules() -> Vec<KeywordRule> {
+    vec![
+        KeywordRule {
+            keyword: "ERROR".to_string(),
+            match_case_sensitive: true,
+            text_coloring: Some(true),
+            whole_line: Some(true),
+            text_color: Some(HexColor::new(ERROR_RGB)),
+            alert_highlight: Some(false),
+            ..KeywordRule::default()
+        },
+        KeywordRule {
+            keyword: "WARN".to_string(),
+            match_case_sensitive: true,
+            text_coloring: Some(true),
+            whole_line: Some(true),
+            text_color: Some(HexColor::new(WARN_RGB)),
+            alert_highlight: Some(false),
+            ..KeywordRule::default()
+        },
+        KeywordRule {
+            keyword: "INFO".to_string(),
+            match_case_sensitive: true,
+            text_coloring: Some(true),
+            whole_line: Some(true),
+            text_color: INFO_RGB.map(HexColor::new),
+            alert_highlight: Some(false),
+            ..KeywordRule::default()
+        },
+    ]
+}
+
+impl Default for Highlighter {
+    fn default() -> Self {
+        Highlighter::defaults()
     }
-    if rule.is_regex {
-        compile_regex(&rule.pattern, rule.case_sensitive)
+}
+
+/// A coloured byte range inside a line, produced by a keyword-only rule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Span {
+    /// Byte range into the line text.
+    pub range: Range<usize>,
+    /// Foreground colour for the span; `None` keeps the normal text colour
+    /// (unless `background` forces a contrasting colour, in which case it is
+    /// resolved here).
+    pub text_color: Option<Rgb>,
+    /// Span background colour.
+    pub background: Option<Rgb>,
+}
+
+/// Whole-line style: background/text colour and the left-edge marker block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LineStyle {
+    pub text_color: Option<Rgb>,
+    pub background: Option<Rgb>,
+    /// Colour block drawn at the left edge of a matching line.
+    pub marker: Option<Rgb>,
+}
+
+/// Counters/alert flags for a line (new-line tracking uses these).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LineActivity {
+    pub hit_counter: bool,
+    pub alert: bool,
+}
+
+/// Everything the view needs for one row.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HighlightedLine {
+    pub spans: Vec<Span>,
+    pub style: LineStyle,
+    pub hit_counter: bool,
+    pub alert: bool,
+}
+
+/// Returns `Ok(())` when the rule can never fail at match time (non-empty
+/// keyword, or a regex that compiles), otherwise a short user-facing message.
+pub fn validate_rule(rule: &KeywordRule) -> Result<(), String> {
+    if rule.keyword.is_empty() {
+        return Err("Keyword must not be empty".to_string());
+    }
+    if rule.match_regular_expression {
+        compile_rule_regex(&rule.keyword, rule.match_case_sensitive)
             .map(|_| ())
             .map_err(|err| short_error(&err))
     } else {
@@ -72,8 +125,14 @@ pub fn validate_rule(rule: &HighlightRule) -> Result<(), String> {
     }
 }
 
-fn compile_regex(pattern: &str, case_sensitive: bool) -> Result<Regex, regex::Error> {
+fn compile_rule_regex(pattern: &str, case_sensitive: bool) -> Result<Regex, regex::Error> {
     RegexBuilder::new(pattern)
+        .case_insensitive(!case_sensitive)
+        .build()
+}
+
+fn compile_text_regex(text: &str, case_sensitive: bool) -> Result<Regex, regex::Error> {
+    RegexBuilder::new(&regex::escape(text))
         .case_insensitive(!case_sensitive)
         .build()
 }
@@ -84,235 +143,481 @@ fn short_error(err: &regex::Error) -> String {
     format!("Invalid regex: {first_line}")
 }
 
-enum Matcher {
-    Text {
-        needle: String,
-        case_sensitive: bool,
-    },
-    Regex(Regex),
-}
-
-struct CompiledRule {
-    matcher: Matcher,
-    color: Option<Rgb>,
-}
-
-impl CompiledRule {
-    fn matches(&self, line: &str, lower_line: &mut Option<String>) -> bool {
-        match &self.matcher {
-            Matcher::Text {
-                needle,
-                case_sensitive: true,
-            } => line.contains(needle.as_str()),
-            Matcher::Text {
-                needle,
-                case_sensitive: false,
-            } => {
-                let lowered = lower_line.get_or_insert_with(|| line.to_lowercase());
-                lowered.contains(needle.as_str())
-            }
-            Matcher::Regex(regex) => regex.is_match(line),
-        }
+/// Black or white, whichever contrasts with `background` (same brightness
+/// formula as the C# `GetContrastColor`).
+pub fn contrast_color(background: Rgb) -> Rgb {
+    let brightness = (u32::from(background[0]) * 299
+        + u32::from(background[1]) * 587
+        + u32::from(background[2]) * 114)
+        / 1000;
+    if brightness > 128 {
+        [0, 0, 0]
+    } else {
+        [255, 255, 255]
     }
 }
 
-/// Compiled rule set.
+struct CompiledRule {
+    regex: Regex,
+    text_coloring: bool,
+    whole_line: bool,
+    text_color: Option<Rgb>,
+    background: Option<Rgb>,
+    hit_counter: bool,
+    alert: bool,
+}
+
+impl CompiledRule {
+    fn compile(rule: &KeywordRule) -> Option<CompiledRule> {
+        if rule.keyword.is_empty() {
+            return None;
+        }
+        let regex = if rule.match_regular_expression {
+            compile_rule_regex(&rule.keyword, rule.match_case_sensitive).ok()?
+        } else {
+            compile_text_regex(&rule.keyword, rule.match_case_sensitive).ok()?
+        };
+        Some(CompiledRule {
+            regex,
+            text_coloring: rule.text_coloring_enabled(),
+            whole_line: rule.whole_line_enabled(),
+            text_color: rule.text_color.map(HexColor::rgb),
+            background: rule.background_color.map(HexColor::rgb),
+            hit_counter: rule.log_hit_counter,
+            alert: rule.alert_highlight_enabled(),
+        })
+    }
+
+    fn matches(&self, line: &str) -> bool {
+        self.regex.is_match(line)
+    }
+}
+
+/// Compiled rule set for one view.
 pub struct Highlighter {
     rules: Vec<CompiledRule>,
 }
 
 impl Highlighter {
-    /// Compiles enabled rules; invalid regexes are skipped.
-    pub fn new(rules: &[HighlightRule]) -> Highlighter {
-        let compiled = rules
-            .iter()
-            .filter(|rule| rule.enabled && !rule.pattern.is_empty())
-            .filter_map(|rule| {
-                let matcher = if rule.is_regex {
-                    Matcher::Regex(compile_regex(&rule.pattern, rule.case_sensitive).ok()?)
-                } else if rule.case_sensitive {
-                    Matcher::Text {
-                        needle: rule.pattern.clone(),
-                        case_sensitive: true,
-                    }
-                } else {
-                    Matcher::Text {
-                        needle: rule.pattern.to_lowercase(),
-                        case_sensitive: false,
-                    }
-                };
-                Some(CompiledRule {
-                    matcher,
-                    color: rule.color,
-                })
-            })
-            .collect();
-        Highlighter { rules: compiled }
+    /// Compiles rules in order; empty keywords and invalid regexes are skipped
+    /// (the dialog rejects them before saving).
+    pub fn new(rules: &[KeywordRule]) -> Highlighter {
+        Highlighter {
+            rules: rules.iter().filter_map(CompiledRule::compile).collect(),
+        }
     }
 
-    /// Highlighter for `HighlightRule::defaults()`.
+    /// Highlighter for [`default_rules`].
     pub fn defaults() -> Highlighter {
-        Highlighter::new(&HighlightRule::defaults())
+        Highlighter::new(&default_rules())
     }
 
-    /// Colour of the first enabled matching rule, or `None` when no rule matches or the
-    /// matching rule wants the normal text colour.
-    pub fn color_for(&self, line: &str) -> Option<Rgb> {
-        let mut lower_line = None;
+    /// Evaluates the rules once for a line: spans, line style and activity.
+    pub fn highlight(&self, line: &str) -> HighlightedLine {
+        let mut out = HighlightedLine::default();
+        let mut coloring: Option<&CompiledRule> = None;
         for rule in &self.rules {
-            if rule.matches(line, &mut lower_line) {
-                return rule.color;
+            if !rule.matches(line) {
+                continue;
+            }
+            out.hit_counter |= rule.hit_counter;
+            out.alert |= rule.alert;
+            if coloring.is_none() && rule.text_coloring {
+                coloring = Some(rule);
             }
         }
-        None
+        let Some(rule) = coloring else {
+            return out;
+        };
+        let base_marker = rule.background.or(rule.text_color);
+        if rule.whole_line {
+            let text_color = match rule.text_color {
+                Some(color) => Some(color),
+                None => rule.background.map(contrast_color),
+            };
+            out.style = LineStyle {
+                text_color,
+                background: rule.background,
+                marker: base_marker,
+            };
+            return out;
+        }
+
+        let text_color = match rule.text_color {
+            Some(color) => Some(color),
+            None => rule.background.map(contrast_color),
+        };
+        out.style = LineStyle {
+            text_color: None,
+            background: None,
+            marker: base_marker,
+        };
+        for found in rule.regex.find_iter(line) {
+            push_span(
+                &mut out.spans,
+                Span {
+                    range: found.range(),
+                    text_color,
+                    background: rule.background,
+                },
+            );
+        }
+        out
     }
+
+    /// Coloured spans of a keyword-only rule (empty for a whole-line rule).
+    pub fn spans(&self, line: &str) -> Vec<Span> {
+        self.highlight(line).spans
+    }
+
+    /// Whole-line style and left-edge marker for a line.
+    pub fn line_style(&self, line: &str) -> LineStyle {
+        self.highlight(line).style
+    }
+
+    /// Hit-counter/alert flags for a line; true when any matching rule asks for
+    /// them (matching rules are merged, as in C# `MatchesKeyword`).
+    pub fn activity(&self, line: &str) -> LineActivity {
+        let mut activity = LineActivity::default();
+        for rule in &self.rules {
+            if !rule.matches(line) {
+                continue;
+            }
+            activity.hit_counter |= rule.hit_counter;
+            activity.alert |= rule.alert;
+        }
+        activity
+    }
+
+    /// Whether any rule matches the line (used by go-to-highlight navigation).
+    pub fn matches_any(&self, line: &str) -> bool {
+        self.rules.iter().any(|rule| rule.matches(line))
+    }
+
+    /// Legacy helper: whole-line foreground colour from the first matching
+    /// colouring rule, or `None` when no rule matches or the line keeps the
+    /// default text colour.
+    pub fn color_for(&self, line: &str) -> Option<Rgb> {
+        self.line_style(line).text_color
+    }
+}
+
+/// Appends `span`, merging it with the previous span when they touch or
+/// overlap and share the same colours.
+fn push_span(spans: &mut Vec<Span>, span: Span) {
+    if let Some(last) = spans.last_mut() {
+        if span.range.start <= last.range.end
+            && span.text_color == last.text_color
+            && span.background == last.background
+        {
+            last.range.end = last.range.end.max(span.range.end);
+            return;
+        }
+    }
+    spans.push(span);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::HexColor;
 
-    fn text_rule(pattern: &str, color: Option<Rgb>, case_sensitive: bool) -> HighlightRule {
-        HighlightRule {
-            pattern: pattern.to_string(),
-            is_regex: false,
-            case_sensitive,
-            color,
-            enabled: true,
-        }
-    }
-
-    fn regex_rule(pattern: &str, color: Option<Rgb>, case_sensitive: bool) -> HighlightRule {
-        HighlightRule {
-            pattern: pattern.to_string(),
-            is_regex: true,
-            case_sensitive,
-            color,
-            enabled: true,
+    fn text_rule(keyword: &str) -> KeywordRule {
+        KeywordRule {
+            keyword: keyword.to_string(),
+            match_case_sensitive: true,
+            text_coloring: Some(true),
+            whole_line: Some(true),
+            text_color: Some(HexColor::new(ERROR_RGB)),
+            alert_highlight: Some(false),
+            ..KeywordRule::default()
         }
     }
 
     #[test]
-    fn defaults_have_expected_order_and_colors() {
-        let rules = HighlightRule::defaults();
+    fn default_rules_order_and_colors() {
+        let rules = default_rules();
         assert_eq!(rules.len(), 3);
-        assert_eq!(rules[0].pattern, "ERROR");
-        assert_eq!(rules[0].color, Some(ERROR_RGB));
-        assert_eq!(rules[1].pattern, "WARN");
-        assert_eq!(rules[1].color, Some(WARN_RGB));
-        assert_eq!(rules[2].pattern, "INFO");
-        assert_eq!(rules[2].color, INFO_RGB);
-        for rule in &rules {
-            assert!(!rule.is_regex);
-            assert!(rule.case_sensitive);
-            assert!(rule.enabled);
-        }
-    }
-
-    #[test]
-    fn defaults_priority_error_wins_over_warn() {
+        assert_eq!(rules[0].keyword, "ERROR");
+        assert_eq!(rules[0].text_color, Some(HexColor::new(ERROR_RGB)));
+        assert_eq!(rules[1].keyword, "WARN");
+        assert_eq!(rules[1].text_color, Some(HexColor::new(WARN_RGB)));
+        assert_eq!(rules[2].keyword, "INFO");
+        assert_eq!(rules[2].text_color, None);
         let highlighter = Highlighter::defaults();
         assert_eq!(
-            highlighter.color_for("ERROR something WARN"),
-            Some(ERROR_RGB)
+            highlighter.highlight("ERROR something WARN").style,
+            LineStyle {
+                text_color: Some(ERROR_RGB),
+                marker: Some(ERROR_RGB),
+                ..LineStyle::default()
+            }
         );
-        assert_eq!(highlighter.color_for("WARN then ERROR"), Some(ERROR_RGB));
-        assert_eq!(highlighter.color_for("plain INFO line"), None);
+        assert_eq!(
+            highlighter.highlight("WARN only").style.text_color,
+            Some(WARN_RGB)
+        );
+        assert_eq!(
+            highlighter.highlight("plain INFO line").style.text_color,
+            None
+        );
+        // INFO still matches (stops later rules) even though it has no colour.
+        assert!(highlighter
+            .highlight("plain INFO line")
+            .style
+            .marker
+            .is_none());
         assert_eq!(highlighter.color_for("nothing noteworthy"), None);
     }
 
     #[test]
-    fn disabled_rule_is_ignored() {
-        let mut rules = HighlightRule::defaults();
-        rules[0].enabled = false;
-        let highlighter = Highlighter::new(&rules);
-        assert_eq!(highlighter.color_for("ERROR WARN"), Some(WARN_RGB));
-        assert_eq!(highlighter.color_for("ERROR only"), None);
+    fn keyword_only_coloring_produces_spans() {
+        let rule = KeywordRule {
+            keyword: "needle".into(),
+            match_case_sensitive: true,
+            text_coloring: Some(true),
+            whole_line: Some(false),
+            text_color: Some(HexColor::new([1, 2, 3])),
+            background_color: Some(HexColor::new([10, 20, 30])),
+            alert_highlight: Some(false),
+            ..KeywordRule::default()
+        };
+        let highlighter = Highlighter::new(&[rule]);
+        let hit = highlighter.highlight("a needle here");
+        assert_eq!(
+            hit.spans,
+            vec![Span {
+                range: 2..8,
+                text_color: Some([1, 2, 3]),
+                background: Some([10, 20, 30]),
+            }]
+        );
+        assert!(hit.style.text_color.is_none());
+        assert_eq!(hit.style.marker, Some([10, 20, 30]));
+        assert_eq!(highlighter.spans("no match"), vec![]);
     }
 
     #[test]
-    fn custom_text_and_regex_rules() {
-        let rules = vec![
-            text_rule("needle", Some([1, 2, 3]), true),
-            regex_rule(r"id=\d+", Some([4, 5, 6]), true),
-        ];
-        let highlighter = Highlighter::new(&rules);
-        assert_eq!(highlighter.color_for("a needle here"), Some([1, 2, 3]));
-        assert_eq!(highlighter.color_for("request id=42 done"), Some([4, 5, 6]));
-        assert_eq!(highlighter.color_for("no matches"), None);
+    fn span_merging_joins_adjacent_and_overlapping_matches() {
+        let rule = KeywordRule {
+            keyword: "aa".into(),
+            match_case_sensitive: true,
+            text_coloring: Some(true),
+            whole_line: Some(false),
+            text_color: Some(HexColor::new([0, 0, 0])),
+            background_color: Some(HexColor::new([255, 255, 255])),
+            alert_highlight: Some(false),
+            ..KeywordRule::default()
+        };
+        let highlighter = Highlighter::new(&[rule]);
+        // "aaaa" yields adjacent matches [0,2) and [2,4) which merge to [0,4).
+        let spans = highlighter.spans("aaaa");
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].range, 0..4);
+        // Separate matches stay separate.
+        let spans = highlighter.spans("aa aa");
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].range, 0..2);
+        assert_eq!(spans[1].range, 3..5);
+    }
+
+    #[test]
+    fn regex_rule_spans_and_case() {
+        let rule = KeywordRule {
+            keyword: r"id=(\d+)".into(),
+            match_regular_expression: true,
+            match_case_sensitive: true,
+            text_coloring: Some(true),
+            whole_line: Some(false),
+            background_color: Some(HexColor::new([0, 0, 0])),
+            alert_highlight: Some(false),
+            ..KeywordRule::default()
+        };
+        let highlighter = Highlighter::new(&[rule]);
+        let spans = highlighter.spans("request id=42 done id=7");
+        assert_eq!(spans.len(), 2);
+        assert_eq!(spans[0].range, 8..13);
+        assert_eq!(spans[1].range, 19..23);
+        // Background with no explicit text colour resolves to white contrast.
+        assert_eq!(spans[0].text_color, Some([255, 255, 255]));
+        assert_eq!(highlighter.spans("ID=42"), vec![]);
+    }
+
+    #[test]
+    fn rule_order_first_matching_coloring_rule_wins() {
+        let first = text_rule("warn");
+        let mut second = text_rule("warn");
+        second.text_color = Some(HexColor::new(WARN_RGB));
+        let highlighter = Highlighter::new(&[first, second.clone()]);
+        assert_eq!(highlighter.line_style("warn").text_color, Some(ERROR_RGB));
+
+        // A rule with text colouring off does not stop a later colouring rule.
+        let mut quiet = text_rule("warn");
+        quiet.text_coloring = Some(false);
+        let highlighter = Highlighter::new(&[quiet, second]);
+        assert_eq!(highlighter.line_style("warn").text_color, Some(WARN_RGB));
+    }
+
+    #[test]
+    fn matching_rules_merge_activity_flags() {
+        let color_only = text_rule("ERROR");
+        let counter = KeywordRule {
+            keyword: "ERROR".into(),
+            match_case_sensitive: true,
+            text_coloring: Some(false),
+            log_hit_counter: true,
+            alert_highlight: Some(false),
+            ..KeywordRule::default()
+        };
+        let alert = KeywordRule {
+            keyword: "boom".into(),
+            text_coloring: Some(false),
+            alert_highlight: Some(true),
+            ..KeywordRule::default()
+        };
+        let highlighter = Highlighter::new(&[color_only, counter, alert]);
+        let activity = highlighter.activity("ERROR boom");
+        assert!(activity.hit_counter);
+        assert!(activity.alert);
+        let activity = highlighter.activity("ERROR only");
+        assert!(activity.hit_counter);
+        assert!(!activity.alert);
+        let activity = highlighter.activity("boom only");
+        assert!(!activity.hit_counter);
+        assert!(activity.alert);
+        let hit = highlighter.highlight("ERROR boom");
+        assert!(hit.hit_counter && hit.alert);
+        assert_eq!(hit.style.text_color, Some(ERROR_RGB));
+        assert!(highlighter.matches_any("boom"));
+        assert!(!highlighter.matches_any("plain"));
     }
 
     #[test]
     fn case_sensitivity_both_ways() {
-        let sensitive = Highlighter::new(&[text_rule("Error", Some(ERROR_RGB), true)]);
-        assert_eq!(sensitive.color_for("Error here"), Some(ERROR_RGB));
-        assert_eq!(sensitive.color_for("error here"), None);
+        let sensitive = Highlighter::new(&[text_rule("Error")]);
+        assert_eq!(
+            sensitive.line_style("Error here").text_color,
+            Some(ERROR_RGB)
+        );
+        assert_eq!(sensitive.line_style("error here").text_color, None);
 
-        let insensitive = Highlighter::new(&[text_rule("Error", Some(ERROR_RGB), false)]);
-        assert_eq!(insensitive.color_for("ERROR here"), Some(ERROR_RGB));
-        assert_eq!(insensitive.color_for("error here"), Some(ERROR_RGB));
-        assert_eq!(insensitive.color_for("Error here"), Some(ERROR_RGB));
-
-        let regex_sensitive = Highlighter::new(&[regex_rule("Err+", Some(ERROR_RGB), true)]);
-        assert_eq!(regex_sensitive.color_for("Err here"), Some(ERROR_RGB));
-        assert_eq!(regex_sensitive.color_for("err here"), None);
-
-        let regex_insensitive = Highlighter::new(&[regex_rule("Err+", Some(ERROR_RGB), false)]);
-        assert_eq!(regex_insensitive.color_for("ERR here"), Some(ERROR_RGB));
+        let mut insensitive_rule = text_rule("Error");
+        insensitive_rule.match_case_sensitive = false;
+        let insensitive = Highlighter::new(&[insensitive_rule]);
+        assert_eq!(
+            insensitive.line_style("ERROR here").text_color,
+            Some(ERROR_RGB)
+        );
+        assert_eq!(
+            insensitive.line_style("error here").text_color,
+            Some(ERROR_RGB)
+        );
+        assert_eq!(
+            insensitive.line_style("Error here").text_color,
+            Some(ERROR_RGB)
+        );
     }
 
     #[test]
-    fn non_ascii_case_insensitive_text_rule() {
-        let highlighter = Highlighter::new(&[text_rule("CAFÉ", Some(WARN_RGB), false)]);
-        assert_eq!(highlighter.color_for("un café ici"), Some(WARN_RGB));
+    fn non_ascii_case_insensitive_spans_keep_byte_offsets() {
+        let rule = KeywordRule {
+            keyword: "CAFÉ".into(),
+            match_case_sensitive: false,
+            text_coloring: Some(true),
+            whole_line: Some(false),
+            background_color: Some(HexColor::new([0, 0, 0])),
+            alert_highlight: Some(false),
+            ..KeywordRule::default()
+        };
+        let highlighter = Highlighter::new(&[rule]);
+        let line = "un café ici";
+        let spans = highlighter.spans(line);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(&line[spans[0].range.clone()], "café");
+    }
+
+    #[test]
+    fn whole_line_background_resolves_contrast_text() {
+        let rule = KeywordRule {
+            keyword: "dark".into(),
+            match_case_sensitive: true,
+            text_coloring: Some(true),
+            whole_line: Some(true),
+            text_color: None,
+            background_color: Some(HexColor::new([0, 0, 0])),
+            alert_highlight: Some(false),
+            ..KeywordRule::default()
+        };
+        let highlighter = Highlighter::new(&[rule]);
+        let style = highlighter.line_style("dark line");
+        assert_eq!(style.background, Some([0, 0, 0]));
+        assert_eq!(style.text_color, Some([255, 255, 255]));
+        assert_eq!(style.marker, Some([0, 0, 0]));
+        assert_eq!(highlighter.spans("dark line"), vec![]);
     }
 
     #[test]
     fn invalid_regex_is_skipped_by_highlighter_and_rejected_by_validate() {
-        let bad = regex_rule(r"([unclosed", Some(ERROR_RGB), true);
+        let bad = KeywordRule {
+            keyword: "([unclosed".into(),
+            match_regular_expression: true,
+            text_coloring: Some(true),
+            whole_line: Some(true),
+            text_color: Some(HexColor::new(ERROR_RGB)),
+            alert_highlight: Some(false),
+            ..KeywordRule::default()
+        };
         assert!(validate_rule(&bad).is_err());
-        let good = text_rule("good", Some(WARN_RGB), true);
+        let good = text_rule("good");
         let highlighter = Highlighter::new(&[bad, good]);
-        assert_eq!(highlighter.color_for("good line"), Some(WARN_RGB));
+        assert_eq!(
+            highlighter.line_style("good line").text_color,
+            Some(ERROR_RGB)
+        );
+        let valid_regex = KeywordRule {
+            keyword: r"\d+".into(),
+            match_regular_expression: true,
+            ..KeywordRule::default()
+        };
+        assert!(validate_rule(&valid_regex).is_ok());
     }
 
     #[test]
-    fn empty_pattern_is_rejected_and_skipped() {
-        let empty_text = text_rule("", Some(ERROR_RGB), true);
-        assert!(validate_rule(&empty_text).is_err());
-        let empty_regex = regex_rule("", Some(ERROR_RGB), true);
-        assert!(validate_rule(&empty_regex).is_err());
-        let highlighter = Highlighter::new(&[empty_text, empty_regex]);
-        assert_eq!(highlighter.color_for("anything"), None);
-        assert!(validate_rule(&text_rule("x", None, true)).is_ok());
-        assert!(validate_rule(&regex_rule(r"\d+", None, false)).is_ok());
+    fn empty_keyword_is_rejected_and_skipped() {
+        let empty = KeywordRule {
+            keyword: String::new(),
+            text_coloring: Some(true),
+            whole_line: Some(true),
+            ..KeywordRule::default()
+        };
+        assert!(validate_rule(&empty).is_err());
+        let highlighter = Highlighter::new(&[empty]);
+        assert!(highlighter.line_style("anything").text_color.is_none());
+        assert!(validate_rule(&text_rule("x")).is_ok());
     }
 
     #[test]
-    fn first_match_wins_even_with_normal_color() {
-        let rules = vec![
-            text_rule("skip", None, true),
-            text_rule("skip", Some(ERROR_RGB), true),
-        ];
-        let highlighter = Highlighter::new(&rules);
-        assert_eq!(highlighter.color_for("skip this"), None);
-
-        let rules = vec![
-            text_rule("warn", Some(WARN_RGB), true),
-            text_rule("warn", Some(ERROR_RGB), true),
-        ];
-        let highlighter = Highlighter::new(&rules);
-        assert_eq!(highlighter.color_for("warn"), Some(WARN_RGB));
+    fn hit_counter_rule_with_default_text_coloring_off() {
+        let rule = KeywordRule {
+            keyword: "BANG".into(),
+            log_hit_counter: true,
+            ..KeywordRule::default()
+        };
+        // Neither text colouring nor alert defaults on for a counter rule.
+        assert!(!rule.text_coloring_enabled());
+        assert!(!rule.alert_highlight_enabled());
+        let highlighter = Highlighter::new(&[rule]);
+        let hit = highlighter.highlight("BANG");
+        assert!(hit.hit_counter);
+        assert!(!hit.alert);
+        assert_eq!(hit.style, LineStyle::default());
     }
 
     #[test]
-    fn case_insensitive_text_rule_shares_lowercase_buffer() {
-        let rules = vec![
-            text_rule("first", None, false),
-            text_rule("second", Some(WARN_RGB), false),
-        ];
-        let highlighter = Highlighter::new(&rules);
-        assert_eq!(highlighter.color_for("FIRST and SECOND"), None);
-        assert_eq!(highlighter.color_for("SECOND only"), Some(WARN_RGB));
+    fn contrast_color_threshold() {
+        assert_eq!(contrast_color([255, 255, 255]), [0, 0, 0]);
+        assert_eq!(contrast_color([0, 0, 0]), [255, 255, 255]);
+        assert_eq!(contrast_color(ERROR_RGB), [0, 0, 0]);
+        assert_eq!(contrast_color(WARN_RGB), [0, 0, 0]);
     }
 }

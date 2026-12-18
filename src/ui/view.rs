@@ -10,7 +10,6 @@ use eframe::egui::{
 };
 
 use crate::actions::{Action, ActionId, ActionRegistry, Menu, MenuPlacement, Shortcut};
-use crate::highlight::{self, HighlightRule, Highlighter};
 use crate::ui::tabs::Tab;
 use crate::ui::{Theme, UiState};
 
@@ -216,9 +215,14 @@ pub(crate) fn central_ui(ui: &mut Ui, state: &mut UiState) {
     let Some(tab) = state.tabs.get_mut(index) else {
         return;
     };
-    let highlighter = &state.highlighter;
 
-    let Tab { id, log, view, .. } = tab;
+    let Tab {
+        id,
+        log,
+        view,
+        highlighter,
+        ..
+    } = tab;
     let ViewState {
         follow,
         auto_resume,
@@ -411,170 +415,6 @@ pub(crate) fn central_ui(ui: &mut Ui, state: &mut UiState) {
         *follow = true;
     }
     *last_offset_y = offset_y;
-}
-
-pub(crate) fn highlight_window(state: &mut UiState, ctx: &egui::Context) {
-    let mut open = state.show_highlight_editor;
-    let mut changed = false;
-    let mut remove_index = None;
-    let mut move_up = None;
-    let mut move_down = None;
-    let mut add_rule = false;
-    let mut reset_rules = false;
-
-    {
-        let rules = &mut state.rules;
-        let rule_errors = &state.rule_errors;
-
-        egui::Window::new("Highlighting rules")
-            .open(&mut open)
-            .default_width(840.0)
-            .resizable(true)
-            .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    if ui.button("Add rule").clicked() {
-                        add_rule = true;
-                    }
-                    if ui.button("Reset defaults").clicked() {
-                        reset_rules = true;
-                    }
-                    ui.label(
-                        "Checked top to bottom; first matching rule wins (a rule without a \
-                         colour stops later rules). New rules are added at the top.",
-                    );
-                });
-                ui.separator();
-
-                if rules.is_empty() {
-                    ui.label("No rules. Click Add rule to create one.");
-                }
-
-                let rule_count = rules.len();
-                for (index, rule) in rules.iter_mut().enumerate() {
-                    let mut row_changed = false;
-                    ui.horizontal(|ui| {
-                        row_changed |= ui
-                            .checkbox(&mut rule.enabled, "")
-                            .on_hover_text("Enable this rule")
-                            .changed();
-                        row_changed |= ui
-                            .add(
-                                egui::TextEdit::singleline(&mut rule.pattern)
-                                    .desired_width(220.0)
-                                    .hint_text("Text or regex pattern"),
-                            )
-                            .changed();
-                        if ui.selectable_label(!rule.is_regex, "Text").clicked() {
-                            rule.is_regex = false;
-                            row_changed = true;
-                        }
-                        if ui.selectable_label(rule.is_regex, "Regex").clicked() {
-                            rule.is_regex = true;
-                            row_changed = true;
-                        }
-                        row_changed |= ui
-                            .checkbox(&mut rule.case_sensitive, "Aa")
-                            .on_hover_text("Case sensitive")
-                            .changed();
-                        let mut has_color = rule.color.is_some();
-                        if ui
-                            .checkbox(&mut has_color, "Colour")
-                            .on_hover_text("Unchecked = normal text colour")
-                            .changed()
-                        {
-                            rule.color = if has_color {
-                                Some(highlight::WARN_RGB)
-                            } else {
-                                None
-                            };
-                            row_changed = true;
-                        }
-                        if let Some(rgb) = rule.color.as_mut() {
-                            row_changed |= ui.color_edit_button_srgb(rgb).changed();
-                        }
-                        if ui
-                            .add_enabled(index > 0, egui::Button::new("Up").small())
-                            .on_hover_text("Move up (higher priority)")
-                            .clicked()
-                        {
-                            move_up = Some(index);
-                        }
-                        if ui
-                            .add_enabled(index + 1 < rule_count, egui::Button::new("Down").small())
-                            .on_hover_text("Move down (lower priority)")
-                            .clicked()
-                        {
-                            move_down = Some(index);
-                        }
-                        if ui.small_button("Remove").clicked() {
-                            remove_index = Some(index);
-                        }
-                    });
-                    if let Some(error) = rule_errors.get(index).and_then(|entry| entry.as_deref()) {
-                        let color = ui.visuals().error_fg_color;
-                        ui.horizontal(|ui| {
-                            ui.add_space(22.0);
-                            ui.colored_label(color, error);
-                        });
-                    }
-                    if row_changed {
-                        changed = true;
-                    }
-                }
-            });
-    }
-
-    if add_rule {
-        // New rules go first so they are not shadowed by the built-in INFO
-        // (normal colour) rule; Up/Down moves them wherever they belong.
-        state.rules.insert(
-            0,
-            HighlightRule {
-                pattern: String::new(),
-                is_regex: false,
-                case_sensitive: false,
-                color: Some(highlight::WARN_RGB),
-                enabled: true,
-            },
-        );
-        changed = true;
-    }
-    if let Some(index) = move_up {
-        if index > 0 && index < state.rules.len() {
-            state.rules.swap(index, index - 1);
-            changed = true;
-        }
-    }
-    if let Some(index) = move_down {
-        if index + 1 < state.rules.len() {
-            state.rules.swap(index, index + 1);
-            changed = true;
-        }
-    }
-    if let Some(index) = remove_index {
-        if index < state.rules.len() {
-            state.rules.remove(index);
-            changed = true;
-        }
-    }
-    if reset_rules {
-        state.rules = HighlightRule::defaults();
-        changed = true;
-    }
-    state.show_highlight_editor = open;
-
-    if changed {
-        state.highlighter = Highlighter::new(&state.rules);
-        state.rule_errors = state
-            .rules
-            .iter()
-            .map(|rule| highlight::validate_rule(rule).err())
-            .collect();
-        for tab in &mut state.tabs {
-            tab.view.row_cache.clear();
-        }
-        ctx.request_repaint();
-    }
 }
 
 fn truncate_to_chars(line: &str, max_chars: usize) -> &str {

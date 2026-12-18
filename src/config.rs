@@ -166,6 +166,9 @@ pub struct KeywordRule {
     pub external_tool: Option<ExternalToolConfig>,
     /// `None` defaults to `!log_hit_counter`, matching the C# model.
     pub text_coloring: Option<bool>,
+    /// `Some(true)` colours the whole matching line; `None`/`Some(false)`
+    /// colours only the matched keyword spans.
+    pub whole_line: Option<bool>,
     /// `None` defaults to `!log_hit_counter`, matching the C# model.
     pub alert_highlight: Option<bool>,
     pub text_color: Option<HexColor>,
@@ -178,6 +181,12 @@ impl KeywordRule {
         self.text_coloring.unwrap_or(!self.log_hit_counter)
     }
 
+    /// Whether matching text is coloured across the whole line; defaults to
+    /// keyword-only spans.
+    pub fn whole_line_enabled(&self) -> bool {
+        self.whole_line.unwrap_or(false)
+    }
+
     /// Whether matches are highlighted as alerts; defaults to `!log_hit_counter`.
     pub fn alert_highlight_enabled(&self) -> bool {
         self.alert_highlight.unwrap_or(!self.log_hit_counter)
@@ -185,7 +194,7 @@ impl KeywordRule {
 }
 
 /// Default options applied to new views ("Save as Default" in the C# UI).
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ViewDefaults {
     pub colors: ViewColors,
@@ -193,6 +202,18 @@ pub struct ViewDefaults {
     pub intervals: ViewIntervals,
     pub keywords: Vec<KeywordRule>,
     pub bookmarks: BookmarkColors,
+}
+
+impl Default for ViewDefaults {
+    fn default() -> Self {
+        Self {
+            colors: ViewColors::default(),
+            font: FontConfig::default(),
+            intervals: ViewIntervals::default(),
+            keywords: crate::highlight::default_rules(),
+            bookmarks: BookmarkColors::default(),
+        }
+    }
 }
 
 /// One tailed file/view and all of its per-view options (C# `TailFileConfig`).

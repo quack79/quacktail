@@ -201,6 +201,7 @@ mod tests {
                             hide_window: false,
                         }),
                         text_coloring: Some(true),
+                        whole_line: Some(true),
                         alert_highlight: Some(false),
                         text_color: Some(HexColor([0xef, 0x53, 0x50])),
                         background_color: None,
