@@ -25,8 +25,47 @@ use regex::{Regex, RegexBuilder};
 
 use crate::engine::LogFile;
 
-/// Lines decoded per batch while scanning; keeps progress smooth and locks short.
+/// Lines streamed per batch while scanning; keeps progress smooth and locks short.
 const SCAN_BATCH_LINES: usize = 2048;
+
+/// Sliding window used to evaluate a compiled regex over a giant single line
+/// without buffering the whole record. Bounded memory and prompt cancellation
+/// matter more than matching patterns spanning more than this many bytes.
+const FILTER_STREAM_WINDOW_BYTES: usize = 256 * 1024;
+
+fn prefix_table(needle: &[u8]) -> Vec<usize> {
+    let mut table = vec![0usize; needle.len()];
+    let mut len = 0usize;
+    for index in 1..needle.len() {
+        let byte = needle[index];
+        while len > 0 && needle[len] != byte {
+            len = table[len - 1];
+        }
+        if needle[len] == byte {
+            len += 1;
+        }
+        table[index] = len;
+    }
+    table
+}
+
+fn feed_kmp(needle: &[u8], failure: &[usize], matched: &mut usize, bytes: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    for &byte in bytes {
+        while *matched > 0 && needle[*matched] != byte {
+            *matched = failure[*matched - 1];
+        }
+        if needle[*matched] == byte {
+            *matched += 1;
+            if *matched == needle.len() {
+                return true;
+            }
+        }
+    }
+    false
+}
 
 /// Match criteria for a filtered line index.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -69,11 +108,34 @@ impl FilterSpec {
             .case_insensitive(!self.case_sensitive)
             .build()
             .map_err(|err| format!("invalid filter pattern {:?}: {err}", self.pattern))?;
+        let keyword = if self.is_regex {
+            None
+        } else {
+            let needle = if self.case_sensitive {
+                self.pattern.clone()
+            } else {
+                self.pattern.to_lowercase()
+            };
+            let failure = prefix_table(needle.as_bytes());
+            Some(KeywordMatcher {
+                needle,
+                failure,
+                case_sensitive: self.case_sensitive,
+            })
+        };
         Ok(LineMatcher {
             regex,
             invert: self.invert,
+            keyword,
         })
     }
+}
+
+#[derive(Debug, Clone)]
+struct KeywordMatcher {
+    needle: String,
+    failure: Vec<usize>,
+    case_sensitive: bool,
 }
 
 /// Compiled line predicate used by [`FilterIndex`].
@@ -81,6 +143,7 @@ impl FilterSpec {
 pub struct LineMatcher {
     regex: Regex,
     invert: bool,
+    keyword: Option<KeywordMatcher>,
 }
 
 impl LineMatcher {
@@ -89,6 +152,138 @@ impl LineMatcher {
     pub fn matches(&self, line: &str) -> bool {
         self.regex.is_match(line) != self.invert
     }
+
+    fn matches_streamed(&self, keyword: &KeywordMatcher, kmp: &mut usize, text: &str) -> bool {
+        if keyword.needle.is_empty() {
+            return true;
+        }
+        if keyword.case_sensitive {
+            feed_kmp(
+                keyword.needle.as_bytes(),
+                &keyword.failure,
+                kmp,
+                text.as_bytes(),
+            )
+        } else {
+            let lowered = text.to_lowercase();
+            feed_kmp(
+                keyword.needle.as_bytes(),
+                &keyword.failure,
+                kmp,
+                lowered.as_bytes(),
+            )
+        }
+    }
+}
+
+enum ChunkDecision {
+    NeedMore,
+    /// Final chunk of the line; payload says whether the line passes the filter.
+    LineDone(bool),
+    /// A match (or inverted non-match) was proven before the line ended; payload
+    /// says whether the line passes the filter.
+    Early(bool),
+}
+
+struct FilterLineState {
+    line: Option<usize>,
+    multi: bool,
+    kmp: usize,
+    window: String,
+    at_line_start: bool,
+}
+
+impl FilterLineState {
+    fn new() -> Self {
+        Self {
+            line: None,
+            multi: false,
+            kmp: 0,
+            window: String::new(),
+            at_line_start: true,
+        }
+    }
+}
+
+fn regex_window_matches(regex: &Regex, window: &str, at_line_start: bool, is_final: bool) -> bool {
+    if at_line_start {
+        for found in regex.find_iter(window) {
+            if is_final || found.end() < window.len() {
+                return true;
+            }
+        }
+        return false;
+    }
+    let mut hay = String::with_capacity(window.len() + 1);
+    hay.push('\0');
+    hay.push_str(window);
+    for found in regex.find_iter(&hay) {
+        if found.start() == 0 {
+            // Starting at the sentinel would be a false `^` at a mid-line window.
+            continue;
+        }
+        if is_final || found.end() < hay.len() {
+            return true;
+        }
+    }
+    false
+}
+
+fn feed_filter_chunk(
+    matcher: &LineMatcher,
+    state: &mut FilterLineState,
+    line: usize,
+    text: &str,
+    is_last: bool,
+) -> ChunkDecision {
+    if state.line != Some(line) {
+        state.line = Some(line);
+        state.multi = false;
+        state.kmp = 0;
+        state.window.clear();
+        state.at_line_start = true;
+    }
+    if !state.multi {
+        if is_last {
+            return ChunkDecision::LineDone(matcher.matches(text));
+        }
+        state.multi = true;
+    }
+    if let Some(keyword) = &matcher.keyword {
+        let pattern_matched = matcher.matches_streamed(keyword, &mut state.kmp, text);
+        if pattern_matched {
+            let passes = !matcher.invert;
+            if is_last {
+                return ChunkDecision::LineDone(passes);
+            }
+            return ChunkDecision::Early(passes);
+        }
+        if is_last {
+            return ChunkDecision::LineDone(matcher.invert);
+        }
+        return ChunkDecision::NeedMore;
+    }
+
+    state.window.push_str(text);
+    if state.window.len() > FILTER_STREAM_WINDOW_BYTES {
+        let mut cut = state.window.len() - FILTER_STREAM_WINDOW_BYTES;
+        while cut < state.window.len() && !state.window.is_char_boundary(cut) {
+            cut += 1;
+        }
+        state.window.drain(..cut);
+        state.at_line_start = false;
+    }
+    if regex_window_matches(&matcher.regex, &state.window, state.at_line_start, is_last) {
+        let passes = !matcher.invert;
+        if is_last {
+            return ChunkDecision::LineDone(passes);
+        }
+        return ChunkDecision::Early(passes);
+    }
+    if is_last {
+        return ChunkDecision::LineDone(matcher.invert);
+    }
+    ChunkDecision::NeedMore
 }
 
 struct MapState {
@@ -442,8 +637,38 @@ fn rescan_last_line(
         shared.map().error = Some("file has too many lines to filter".to_owned());
         return false;
     };
-    let lines = source.lines(index, 1);
-    let Some(line) = lines.first() else {
+    let mut state = FilterLineState::new();
+    let mut decided: Option<bool> = None;
+    let mut cancelled = false;
+    let result = source.stream_lines(index, 1, |line, text, is_last| {
+        if shared.stop.load(Ordering::Acquire) {
+            cancelled = true;
+            return true;
+        }
+        match feed_filter_chunk(matcher, &mut state, line, text, is_last) {
+            ChunkDecision::NeedMore => false,
+            ChunkDecision::LineDone(passes) => {
+                decided = Some(passes);
+                false
+            }
+            ChunkDecision::Early(passes) => {
+                decided = Some(passes);
+                true
+            }
+        }
+    });
+    if cancelled {
+        return false;
+    }
+    if result.is_err() {
+        let message = source
+            .status()
+            .error
+            .unwrap_or_else(|| "filter source is unavailable".to_owned());
+        shared.map().error = Some(message);
+        return false;
+    }
+    let Some(matched) = decided else {
         let message = source
             .status()
             .error
@@ -451,7 +676,6 @@ fn rescan_last_line(
         shared.map().error = Some(message);
         return false;
     };
-    let matched = matcher.matches(line);
     let mut map = shared.map();
     if map.matches.last().copied() == Some(index_u32) {
         map.matches.pop();
@@ -463,9 +687,11 @@ fn rescan_last_line(
     true
 }
 
-/// Scans file lines `[*synced_lines, target)` in batches, appending matches to
-/// the shared map. `progress_range` maps scan completion onto a slice of the
-/// progress bar; `None` leaves progress at `1.0` for small appends.
+/// Streams lines `[*synced_lines, target)` in batches, appending matches to the
+/// shared map. Long single lines are matched chunk by chunk; a proven match
+/// stops reading the rest of the record and resumes at the following line.
+/// `progress_range` maps scan completion onto a slice of the progress bar;
+/// `None` leaves progress at `1.0` for small appends.
 fn scan_range(
     source: &mut LogFile,
     matcher: &LineMatcher,
@@ -482,9 +708,55 @@ fn scan_range(
         if shared.stop.load(Ordering::Acquire) {
             return false;
         }
-        let count = (target - cursor).min(SCAN_BATCH_LINES);
-        let lines = source.lines(cursor, count);
-        if lines.is_empty() {
+        let batch_len = (target - cursor).min(SCAN_BATCH_LINES);
+        let batch_start = cursor;
+        let mut matched: Vec<u32> = Vec::new();
+        let mut error: Option<String> = None;
+        let mut cancelled = false;
+        let mut early_next: Option<usize> = None;
+        let mut state = FilterLineState::new();
+        let result = source.stream_lines(batch_start, batch_len, |line, text, is_last| {
+            if shared.stop.load(Ordering::Acquire) {
+                cancelled = true;
+                return true;
+            }
+            match feed_filter_chunk(matcher, &mut state, line, text, is_last) {
+                ChunkDecision::NeedMore => false,
+                ChunkDecision::LineDone(passes) => {
+                    if passes {
+                        match u32::try_from(line) {
+                            Ok(index) => matched.push(index),
+                            Err(_) => {
+                                error = Some("file has too many lines to filter".to_owned());
+                                return true;
+                            }
+                        }
+                    }
+                    false
+                }
+                ChunkDecision::Early(passes) => {
+                    if passes {
+                        match u32::try_from(line) {
+                            Ok(index) => matched.push(index),
+                            Err(_) => {
+                                error = Some("file has too many lines to filter".to_owned());
+                                return true;
+                            }
+                        }
+                    }
+                    early_next = Some(line.saturating_add(1));
+                    true
+                }
+            }
+        });
+        if cancelled {
+            return false;
+        }
+        if let Some(message) = error {
+            shared.map().error = Some(message);
+            return false;
+        }
+        if result.is_err() {
             let message = source
                 .status()
                 .error
@@ -492,33 +764,23 @@ fn scan_range(
             shared.map().error = Some(message);
             return false;
         }
-        let mut matched = Vec::new();
-        for (offset, line) in lines.iter().enumerate() {
-            if matcher.matches(line) {
-                match u32::try_from(cursor + offset) {
-                    Ok(index) => matched.push(index),
-                    Err(_) => {
-                        shared.map().error = Some("file has too many lines to filter".to_owned());
-                        return false;
-                    }
-                }
-            }
-        }
-        let batch_len = lines.len();
-        drop(lines);
+        let next_cursor = early_next.map_or(batch_start + batch_len, |next| next.min(target));
         {
             let mut map = shared.map();
             map.matches.extend(matched);
-            map.source_lines = cursor + batch_len;
+            map.source_lines = next_cursor;
             map.error = None;
         }
-        cursor += batch_len;
+        cursor = next_cursor;
         *synced_lines = cursor;
         if let Some((base, span)) = progress_range {
             if target > 0 {
                 let ratio = cursor as f32 / target as f32;
                 shared.set_progress(base + (span - base) * ratio);
             }
+        }
+        if early_next.is_some() {
+            continue;
         }
     }
     true
@@ -882,5 +1144,60 @@ mod tests {
         if lazy.is_indexing() {
             assert!(result.is_err());
         }
+    }
+
+    #[test]
+    fn giant_single_line_filters_stream_and_handle_anchors() {
+        let dir = TempDir::new("giant-stream");
+        let path = dir.file("giant.log");
+        let mut content = String::new();
+        content.push_str(&"x".repeat(32_766));
+        content.push_str("NEEDLE");
+        content.push_str(&"y".repeat(2 * 1024 * 1024 + 1024));
+        content.push_str("ERROR\n");
+        content.push_str("ERROR\n");
+        content.push_str("info\n");
+        fs::write(&path, content).unwrap();
+        let log = LogFile::open(&path).unwrap();
+        assert_eq!(log.line_count(), 3);
+
+        // Keyword needle spans the streaming chunk boundary; a proven match on
+        // the giant line stops reading the rest of that record.
+        let filter = FilterIndex::start(&log, FilterSpec::keyword("needle", false, false)).unwrap();
+        wait_for(&filter, Duration::from_secs(5), |filter| {
+            !filter.is_building()
+        });
+        assert_eq!(rows(&filter), vec![0]);
+        assert_eq!(filter.source_lines(), 3);
+        assert_eq!(filter.error(), None);
+
+        // Inverted keyword: the matched giant line is skipped early and the next
+        // lines resume normally.
+        let filter = FilterIndex::start(&log, FilterSpec::keyword("needle", false, true)).unwrap();
+        wait_for(&filter, Duration::from_secs(5), |filter| {
+            !filter.is_building()
+        });
+        assert_eq!(rows(&filter), vec![1, 2]);
+        assert_eq!(filter.source_lines(), 3);
+
+        // Regex on a multi-chunk line: unanchored and end-anchored matches work;
+        // start/end anchors don't falsely match mid-window boundaries.
+        let filter = FilterIndex::start(&log, FilterSpec::regex("ERROR$", true, false)).unwrap();
+        wait_for(&filter, Duration::from_secs(5), |filter| {
+            !filter.is_building()
+        });
+        assert_eq!(rows(&filter), vec![0, 1]);
+
+        let filter = FilterIndex::start(&log, FilterSpec::regex("^ERROR$", true, false)).unwrap();
+        wait_for(&filter, Duration::from_secs(5), |filter| {
+            !filter.is_building()
+        });
+        assert_eq!(rows(&filter), vec![1]);
+
+        let filter = FilterIndex::start(&log, FilterSpec::regex("ERROR", true, false)).unwrap();
+        wait_for(&filter, Duration::from_secs(5), |filter| {
+            !filter.is_building()
+        });
+        assert_eq!(rows(&filter), vec![0, 1]);
     }
 }

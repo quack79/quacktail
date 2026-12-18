@@ -42,11 +42,46 @@ pub enum SearchDirection {
     Backward,
 }
 
-/// Number of lines fetched per `LogFile::lines` call while scanning.
+/// Number of lines streamed per scan window.
 const SCAN_WINDOW: usize = 1024;
+
+fn prefix_table(needle: &[u8]) -> Vec<usize> {
+    let mut table = vec![0usize; needle.len()];
+    let mut len = 0usize;
+    for index in 1..needle.len() {
+        let byte = needle[index];
+        while len > 0 && needle[len] != byte {
+            len = table[len - 1];
+        }
+        if needle[len] == byte {
+            len += 1;
+        }
+        table[index] = len;
+    }
+    table
+}
+
+fn feed_kmp(needle: &[u8], failure: &[usize], matched: &mut usize, bytes: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    for &byte in bytes {
+        while *matched > 0 && needle[*matched] != byte {
+            *matched = failure[*matched - 1];
+        }
+        if needle[*matched] == byte {
+            *matched += 1;
+            if *matched == needle.len() {
+                return true;
+            }
+        }
+    }
+    false
+}
 
 struct LineMatcher {
     needle: String,
+    failure: Vec<usize>,
     case_sensitive: bool,
 }
 
@@ -60,8 +95,10 @@ impl LineMatcher {
         } else {
             query.text.to_lowercase()
         };
+        let failure = prefix_table(needle.as_bytes());
         Some(LineMatcher {
             needle,
+            failure,
             case_sensitive: query.match_case,
         })
     }
@@ -73,6 +110,165 @@ impl LineMatcher {
             line.to_lowercase().contains(self.needle.as_str())
         }
     }
+
+    /// Feeds one chunk of a long line, returning true as soon as the needle is
+    /// found across chunk boundaries (KMP state in `matched`).
+    fn feed_stream(&self, matched: &mut usize, text: &str) -> bool {
+        let needle = self.needle.as_bytes();
+        if self.case_sensitive {
+            feed_kmp(needle, &self.failure, matched, text.as_bytes())
+        } else {
+            let lowered = text.to_lowercase();
+            feed_kmp(needle, &self.failure, matched, lowered.as_bytes())
+        }
+    }
+}
+
+struct ChunkLineState {
+    line: Option<usize>,
+    multi: bool,
+    matched: usize,
+    hit: bool,
+}
+
+impl ChunkLineState {
+    fn new() -> Self {
+        Self {
+            line: None,
+            multi: false,
+            matched: 0,
+            hit: false,
+        }
+    }
+}
+
+/// Feeds one streamed chunk; returns true when the current line is known to
+/// match (either on a single-chunk line or as soon as a long line hits).
+fn line_chunk_match(
+    matcher: &LineMatcher,
+    state: &mut ChunkLineState,
+    line: usize,
+    text: &str,
+    is_last: bool,
+) -> bool {
+    if state.line != Some(line) {
+        state.line = Some(line);
+        state.multi = false;
+        state.matched = 0;
+        state.hit = false;
+    }
+    if !state.multi {
+        if is_last {
+            state.hit = matcher.matches(text);
+            return state.hit;
+        }
+        state.multi = true;
+    }
+    if !state.hit {
+        state.hit = matcher.feed_stream(&mut state.matched, text);
+    }
+    state.hit
+}
+
+fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+}
+
+/// Scans `[start, end)` forward over streamed chunks, stopping promptly on a
+/// hit, cancellation, or read failure. `Err(())` means cancelled.
+fn scan_forward_streaming(
+    log: &mut LogFile,
+    matcher: &LineMatcher,
+    start: usize,
+    end: usize,
+    cancel: Option<&AtomicBool>,
+    progress: Option<&AtomicU64>,
+) -> Result<Option<usize>, ()> {
+    let mut pos = start;
+    while pos < end {
+        if is_cancelled(cancel) {
+            return Err(());
+        }
+        let count = (end - pos).min(SCAN_WINDOW);
+        let mut state = ChunkLineState::new();
+        let mut hit = None;
+        let mut cancelled = false;
+        let result = log.stream_lines(pos, count, |line, text, is_last| {
+            if is_cancelled(cancel) {
+                cancelled = true;
+                return true;
+            }
+            if line_chunk_match(matcher, &mut state, line, text, is_last) {
+                hit = Some(line);
+                return true;
+            }
+            if is_last {
+                if let Some(progress) = progress {
+                    progress.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            false
+        });
+        if result.is_err() {
+            break;
+        }
+        if let Some(hit) = hit {
+            return Ok(Some(hit));
+        }
+        if cancelled || is_cancelled(cancel) {
+            return Err(());
+        }
+        pos += count;
+    }
+    Ok(None)
+}
+
+/// Scans backward from `start` over streamed chunks in ascending windows,
+/// returning the highest matching line in the nearest window. `Err(())` means
+/// cancelled.
+fn scan_backward_streaming(
+    log: &mut LogFile,
+    matcher: &LineMatcher,
+    start: usize,
+    cancel: Option<&AtomicBool>,
+    progress: Option<&AtomicU64>,
+) -> Result<Option<usize>, ()> {
+    let mut end = start.saturating_add(1);
+    while end > 0 {
+        if is_cancelled(cancel) {
+            return Err(());
+        }
+        let chunk_start = end.saturating_sub(SCAN_WINDOW);
+        let mut state = ChunkLineState::new();
+        let mut last_hit = None;
+        let mut cancelled = false;
+        let result = log.stream_lines(chunk_start, end - chunk_start, |line, text, is_last| {
+            if is_cancelled(cancel) {
+                cancelled = true;
+                return true;
+            }
+            if line_chunk_match(matcher, &mut state, line, text, is_last) {
+                last_hit = Some(line);
+            }
+            if is_last {
+                if let Some(progress) = progress {
+                    progress.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            false
+        });
+        if result.is_err() {
+            break;
+        }
+        if cancelled || is_cancelled(cancel) {
+            return Err(());
+        }
+        if let Some(hit) = last_hit {
+            return Ok(Some(hit));
+        }
+        end = chunk_start;
+    }
+    Ok(None)
 }
 
 /// Searches `range` (forward, ascending) for the first line containing the query.
@@ -84,21 +280,9 @@ pub fn find_in_range(log: &mut LogFile, query: &SearchQuery, range: Range<usize>
     if start >= end {
         return None;
     }
-    let mut pos = start;
-    while pos < end {
-        let count = (end - pos).min(SCAN_WINDOW);
-        let lines = log.lines(pos, count);
-        if lines.is_empty() {
-            break;
-        }
-        for (offset, line) in lines.iter().enumerate() {
-            if matcher.matches(line) {
-                return Some(pos + offset);
-            }
-        }
-        pos += lines.len();
-    }
-    None
+    scan_forward_streaming(log, &matcher, start, end, None, None)
+        .ok()
+        .flatten()
 }
 
 /// Searches from `start` (inclusive) toward the end (forward) or toward line 0
@@ -115,50 +299,15 @@ pub fn find_match(
         return None;
     }
     match direction {
-        SearchDirection::Forward => scan_forward(log, &matcher, start, line_count),
-        SearchDirection::Backward => scan_backward(log, &matcher, start),
+        SearchDirection::Forward => {
+            scan_forward_streaming(log, &matcher, start, line_count, None, None)
+                .ok()
+                .flatten()
+        }
+        SearchDirection::Backward => scan_backward_streaming(log, &matcher, start, None, None)
+            .ok()
+            .flatten(),
     }
-}
-
-fn scan_forward(
-    log: &mut LogFile,
-    matcher: &LineMatcher,
-    start: usize,
-    line_count: usize,
-) -> Option<usize> {
-    let mut pos = start;
-    while pos < line_count {
-        let count = (line_count - pos).min(SCAN_WINDOW);
-        let lines = log.lines(pos, count);
-        if lines.is_empty() {
-            break;
-        }
-        for (offset, line) in lines.iter().enumerate() {
-            if matcher.matches(line) {
-                return Some(pos + offset);
-            }
-        }
-        pos += lines.len();
-    }
-    None
-}
-
-fn scan_backward(log: &mut LogFile, matcher: &LineMatcher, start: usize) -> Option<usize> {
-    let mut end = start + 1;
-    while end > 0 {
-        let chunk_start = end.saturating_sub(SCAN_WINDOW);
-        let lines = log.lines(chunk_start, end - chunk_start);
-        if lines.is_empty() {
-            break;
-        }
-        for (offset, line) in lines.iter().enumerate().rev() {
-            if matcher.matches(line) {
-                return Some(chunk_start + offset);
-            }
-        }
-        end = chunk_start;
-    }
-    None
 }
 
 /// Result of a completed background search. `wrapped` is true when the hit came
@@ -416,25 +565,14 @@ fn scan_forward_job(
     cancel: &AtomicBool,
     progress: &AtomicU64,
 ) -> Result<Option<usize>, ()> {
-    let mut pos = start;
-    while pos < line_count {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(());
-        }
-        let count = (line_count - pos).min(SCAN_WINDOW);
-        let lines = log.lines(pos, count);
-        if lines.is_empty() {
-            break;
-        }
-        for (offset, line) in lines.iter().enumerate() {
-            if matcher.matches(line) {
-                return Ok(Some(pos + offset));
-            }
-        }
-        pos += lines.len();
-        progress.fetch_add(lines.len() as u64, Ordering::Relaxed);
-    }
-    Ok(None)
+    scan_forward_streaming(
+        log,
+        matcher,
+        start,
+        line_count,
+        Some(cancel),
+        Some(progress),
+    )
 }
 
 fn scan_backward_job(
@@ -444,25 +582,7 @@ fn scan_backward_job(
     cancel: &AtomicBool,
     progress: &AtomicU64,
 ) -> Result<Option<usize>, ()> {
-    let mut end = start.saturating_add(1);
-    while end > 0 {
-        if cancel.load(Ordering::Relaxed) {
-            return Err(());
-        }
-        let chunk_start = end.saturating_sub(SCAN_WINDOW);
-        let lines = log.lines(chunk_start, end - chunk_start);
-        if lines.is_empty() {
-            break;
-        }
-        for (offset, line) in lines.iter().enumerate().rev() {
-            if matcher.matches(line) {
-                return Ok(Some(chunk_start + offset));
-            }
-        }
-        end = chunk_start;
-        progress.fetch_add(lines.len() as u64, Ordering::Relaxed);
-    }
-    Ok(None)
+    scan_backward_streaming(log, matcher, start, Some(cancel), Some(progress))
 }
 
 /// Parses a 1-based line number typed by the user into a 0-based line index.
@@ -1126,5 +1246,90 @@ mod tests {
             drop_at.elapsed()
         );
         assert_eq!(progress.load(Ordering::Relaxed), total);
+    }
+
+    #[test]
+    fn giant_single_line_search_streams_and_cancels() {
+        let mut contents = String::new();
+        contents.push_str(&"x".repeat(32_766));
+        contents.push_str("NEEDLE");
+        contents.push_str(&"y".repeat(2 * 1024 * 1024 + 1024));
+        contents.push_str("\ntail line\n");
+        let temp = TempLog::new(&contents);
+        let mut log = temp.open();
+        assert_eq!(log.line_count(), 2);
+
+        // The needle spans the 32 KiB streaming chunk boundary inside a >2 MiB
+        // single line; both directions must find it without full-line reads.
+        assert_eq!(
+            find_match(
+                &mut log,
+                &query("needle", false),
+                0,
+                SearchDirection::Forward
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            find_match(
+                &mut log,
+                &query("NEEDLE", true),
+                1,
+                SearchDirection::Backward
+            ),
+            Some(0)
+        );
+        assert_eq!(
+            find_match(&mut log, &query("tail", true), 0, SearchDirection::Forward),
+            Some(1)
+        );
+        assert_eq!(
+            find_in_range(&mut log, &query("missing", false), 0..2),
+            None
+        );
+
+        // Cancelling/dropping a job scanning a giant record joins promptly.
+        let line_count = log.line_count();
+        let mut job = SearchJob::start(
+            &log,
+            query("missing", false),
+            None,
+            line_count,
+            SearchDirection::Forward,
+            true,
+        )
+        .unwrap();
+        let cancel_at = Instant::now();
+        job.cancel();
+        let outcome = finish_job(&mut job);
+        assert_eq!(
+            outcome,
+            SearchOutcome {
+                hit: None,
+                wrapped: false
+            }
+        );
+        assert!(
+            cancel_at.elapsed() < Duration::from_secs(1),
+            "cancelled giant-line search took {:?}",
+            cancel_at.elapsed()
+        );
+
+        let job = SearchJob::start(
+            &log,
+            query("missing", false),
+            None,
+            line_count,
+            SearchDirection::Forward,
+            true,
+        )
+        .unwrap();
+        let drop_at = Instant::now();
+        drop(job);
+        assert!(
+            drop_at.elapsed() < Duration::from_secs(1),
+            "dropping giant-line search took {:?}",
+            drop_at.elapsed()
+        );
     }
 }

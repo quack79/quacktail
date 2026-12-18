@@ -581,6 +581,333 @@ fn emit_truncated(kind: EncodingKind, bytes: &[u8], out: &mut Vec<String>) {
     out.push(text);
 }
 
+/// Raw bytes buffered per line before the streaming matcher flushes a chunk.
+const STREAM_FLUSH_BYTES: usize = 32 * 1024;
+
+/// Streams lines `skip_lines..skip_lines + take_lines` from a byte range that
+/// starts at a line boundary, calling `on_chunk(text, is_last)` with bounded
+/// decoded text pieces. Giant records never accumulate in full: a trailing
+/// incomplete character/CR/UTF-16 surrogate is held in a small buffer and the
+/// rest is decoded and emitted. `on_chunk` returning `false` stops promptly
+/// (before reading the rest of the line).
+pub(crate) fn stream_range_lines<F>(
+    file: &File,
+    kind: EncodingKind,
+    start: u64,
+    end: u64,
+    skip_lines: usize,
+    take_lines: usize,
+    mut on_chunk: F,
+) -> io::Result<usize>
+where
+    F: FnMut(&str, bool) -> bool,
+{
+    if take_lines == 0 || start >= end {
+        return Ok(0);
+    }
+    let end_line = skip_lines.saturating_add(take_lines);
+    let (completed, _continued) = if is_utf16(kind) {
+        stream_utf16_range_lines(file, kind, start, end, skip_lines, end_line, &mut on_chunk)?
+    } else {
+        stream_byte_range_lines(file, kind, start, end, skip_lines, end_line, &mut on_chunk)?
+    };
+    Ok(completed)
+}
+
+fn utf8_complete_prefix(bytes: &[u8]) -> usize {
+    match std::str::from_utf8(bytes) {
+        Ok(_) => bytes.len(),
+        Err(err) if err.error_len().is_none() => err.valid_up_to(),
+        Err(_) => bytes.len(),
+    }
+}
+
+fn flush_byte_prefix<F>(
+    kind: EncodingKind,
+    line_buf: &mut Vec<u8>,
+    had_chunks: &mut bool,
+    on_chunk: &mut F,
+) -> bool
+where
+    F: FnMut(&str, bool) -> bool,
+{
+    let mut flush_len = line_buf.len();
+    if matches!(kind, EncodingKind::Utf8 | EncodingKind::Utf8Bom) {
+        flush_len = utf8_complete_prefix(line_buf);
+    }
+    if flush_len > 0 && line_buf[flush_len - 1] == b'\r' {
+        // Hold a possible CRLF terminator until the next byte is known.
+        flush_len -= 1;
+    }
+    if flush_len == 0 {
+        return true;
+    }
+    let text = decode_raw(kind, &line_buf[..flush_len]);
+    line_buf.drain(..flush_len);
+    *had_chunks = true;
+    on_chunk(&text, false)
+}
+
+fn append_byte_segment<F>(
+    mut segment: &[u8],
+    kind: EncodingKind,
+    line_buf: &mut Vec<u8>,
+    had_chunks: &mut bool,
+    on_chunk: &mut F,
+) -> bool
+where
+    F: FnMut(&str, bool) -> bool,
+{
+    while !segment.is_empty() {
+        let room = STREAM_FLUSH_BYTES.saturating_sub(line_buf.len()).max(1);
+        let take = segment.len().min(room);
+        line_buf.extend_from_slice(&segment[..take]);
+        segment = &segment[take..];
+        if line_buf.len() >= STREAM_FLUSH_BYTES
+            && !flush_byte_prefix(kind, line_buf, had_chunks, on_chunk)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn stream_byte_range_lines<F>(
+    file: &File,
+    kind: EncodingKind,
+    start: u64,
+    end: u64,
+    skip_lines: usize,
+    end_line: usize,
+    on_chunk: &mut F,
+) -> io::Result<(usize, bool)>
+where
+    F: FnMut(&str, bool) -> bool,
+{
+    let mut completed = 0usize;
+    let mut line_no = 0usize;
+    let mut line_buf: Vec<u8> = Vec::new();
+    let mut had_chunks = false;
+    let mut line_has_bytes = false;
+    let mut offset = start;
+    let mut remaining = end.saturating_sub(start);
+    let buf_len = remaining.min(SCAN_BUF_BYTES as u64).max(1) as usize;
+    let mut buf = vec![0u8; buf_len];
+
+    while remaining > 0 {
+        let want = remaining.min(buf.len() as u64) as usize;
+        let n = super::read_some_at(file, offset, &mut buf[..want])?;
+        if n == 0 {
+            break;
+        }
+        offset += n as u64;
+        remaining -= n as u64;
+        let mut slice = &buf[..n];
+        while !slice.is_empty() {
+            let newline = memchr::memchr(b'\n', slice);
+            let (segment, hit_newline) = match newline {
+                Some(idx) => (&slice[..idx], true),
+                None => (slice, false),
+            };
+            let in_range = line_no >= skip_lines && line_no < end_line;
+            if in_range {
+                if !segment.is_empty() {
+                    line_has_bytes = true;
+                    if !append_byte_segment(segment, kind, &mut line_buf, &mut had_chunks, on_chunk)
+                    {
+                        return Ok((completed, false));
+                    }
+                }
+                if hit_newline {
+                    if line_buf.last() == Some(&b'\r') {
+                        line_buf.pop();
+                    }
+                    let keep = if !line_buf.is_empty() || !had_chunks {
+                        let text = decode_raw(kind, &line_buf);
+                        on_chunk(&text, true)
+                    } else {
+                        on_chunk("", true)
+                    };
+                    if !keep {
+                        return Ok((completed, false));
+                    }
+                    completed += 1;
+                }
+            }
+            if hit_newline {
+                line_buf.clear();
+                had_chunks = false;
+                line_has_bytes = false;
+                line_no += 1;
+                if line_no >= end_line {
+                    return Ok((completed, true));
+                }
+                slice = &slice[newline.map_or(0, |idx| idx + 1)..];
+            } else {
+                slice = &[];
+            }
+        }
+    }
+
+    let in_range = line_no >= skip_lines && line_no < end_line;
+    if in_range && line_has_bytes {
+        let keep = if !line_buf.is_empty() {
+            let text = decode_raw(kind, &line_buf);
+            on_chunk(&text, true)
+        } else if had_chunks {
+            on_chunk("", true)
+        } else {
+            true
+        };
+        if !keep {
+            return Ok((completed, false));
+        }
+        completed += 1;
+    }
+    Ok((completed, true))
+}
+
+fn flush_utf16_prefix<F>(
+    kind: EncodingKind,
+    little_endian: bool,
+    line_buf: &mut Vec<u8>,
+    had_chunks: &mut bool,
+    on_chunk: &mut F,
+) -> bool
+where
+    F: FnMut(&str, bool) -> bool,
+{
+    let mut flush_len = line_buf.len() & !1;
+    if flush_len >= 2
+        && last_code_unit(&line_buf[..flush_len], little_endian) >= 0xD800
+        && last_code_unit(&line_buf[..flush_len], little_endian) <= 0xDBFF
+    {
+        // Hold a high surrogate until its low half arrives.
+        flush_len -= 2;
+    }
+    if flush_len >= 2 && last_code_unit(&line_buf[..flush_len], little_endian) == 0x000D {
+        // Hold a possible CRLF terminator until the next code unit is known.
+        flush_len -= 2;
+    }
+    if flush_len == 0 {
+        return true;
+    }
+    let text = decode_raw(kind, &line_buf[..flush_len]);
+    line_buf.drain(..flush_len);
+    *had_chunks = true;
+    on_chunk(&text, false)
+}
+
+fn stream_utf16_range_lines<F>(
+    file: &File,
+    kind: EncodingKind,
+    start: u64,
+    end: u64,
+    skip_lines: usize,
+    end_line: usize,
+    on_chunk: &mut F,
+) -> io::Result<(usize, bool)>
+where
+    F: FnMut(&str, bool) -> bool,
+{
+    let little_endian = matches!(kind, EncodingKind::Utf16Le);
+    let mut completed = 0usize;
+    let mut line_no = 0usize;
+    let mut line_buf: Vec<u8> = Vec::new();
+    let mut had_chunks = false;
+    let mut line_has_bytes = false;
+    let mut carry: Option<u8> = None;
+    let mut offset = start;
+    let mut remaining = end.saturating_sub(start);
+    let buf_len = remaining.min(SCAN_BUF_BYTES as u64).max(1) as usize;
+    let mut buf = vec![0u8; buf_len];
+
+    while remaining > 0 {
+        let want = remaining.min(buf.len() as u64) as usize;
+        let n = super::read_some_at(file, offset, &mut buf[..want])?;
+        if n == 0 {
+            break;
+        }
+        offset += n as u64;
+        remaining -= n as u64;
+        for &byte in &buf[..n] {
+            let Some(first) = carry.take() else {
+                carry = Some(byte);
+                continue;
+            };
+            let unit = if little_endian {
+                u16::from(first) | (u16::from(byte) << 8)
+            } else {
+                (u16::from(first) << 8) | u16::from(byte)
+            };
+            let in_range = line_no >= skip_lines && line_no < end_line;
+            if unit == 0x000A {
+                if in_range {
+                    if line_buf.len() >= 2 && last_code_unit(&line_buf, little_endian) == 0x000D {
+                        line_buf.truncate(line_buf.len() - 2);
+                    }
+                    let keep = if !line_buf.is_empty() || !had_chunks {
+                        let text = decode_raw(kind, &line_buf);
+                        on_chunk(&text, true)
+                    } else {
+                        on_chunk("", true)
+                    };
+                    if !keep {
+                        return Ok((completed, false));
+                    }
+                    completed += 1;
+                }
+                line_buf.clear();
+                had_chunks = false;
+                line_has_bytes = false;
+                line_no += 1;
+                if line_no >= end_line {
+                    return Ok((completed, true));
+                }
+            } else if in_range {
+                line_has_bytes = true;
+                line_buf.push(first);
+                line_buf.push(byte);
+                if line_buf.len() >= STREAM_FLUSH_BYTES
+                    && !flush_utf16_prefix(
+                        kind,
+                        little_endian,
+                        &mut line_buf,
+                        &mut had_chunks,
+                        on_chunk,
+                    )
+                {
+                    return Ok((completed, false));
+                }
+            }
+        }
+    }
+
+    if let Some(byte) = carry.take() {
+        let in_range = line_no >= skip_lines && line_no < end_line;
+        if in_range {
+            line_has_bytes = true;
+            line_buf.push(byte);
+        }
+    }
+    let in_range = line_no >= skip_lines && line_no < end_line;
+    if in_range && line_has_bytes {
+        let keep = if !line_buf.is_empty() {
+            let text = decode_raw(kind, &line_buf);
+            on_chunk(&text, true)
+        } else if had_chunks {
+            on_chunk("", true)
+        } else {
+            true
+        };
+        if !keep {
+            return Ok((completed, false));
+        }
+        completed += 1;
+    }
+    Ok((completed, true))
+}
+
 fn decode_raw(kind: EncodingKind, bytes: &[u8]) -> String {
     if kind == EncodingKind::Ascii {
         return bytes

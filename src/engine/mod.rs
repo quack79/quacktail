@@ -48,6 +48,9 @@ const MAX_CACHEABLE_BLOCK_BYTES: u64 = 2 * MAX_CHECKPOINT_BYTES;
 /// [`LogFile::display_line`] (a trailing ellipsis marks truncation).
 pub const DISPLAY_LINE_MAX_BYTES: usize = 16 * 1024;
 
+/// Maximum decoded bytes delivered per chunk by [`LogFile::stream_lines`].
+pub const STREAM_CHUNK_BYTES: usize = 64 * 1024;
+
 /// Maximum number of decoded line blocks kept in memory for plain files.
 const MAX_CACHED_BLOCKS: usize = 2;
 
@@ -710,6 +713,215 @@ impl LogFile {
         }
     }
 
+    /// Streams visible lines `[start, start + count)` in order, calling
+    /// `visit(line_index, text, is_last)` with bounded UTF-8 text chunks of each
+    /// line. A line ends with a call where `is_last` is true; that final chunk
+    /// may be empty for an empty line or when the line ended exactly on a chunk
+    /// boundary. Giant single records are decoded incrementally in bounded
+    /// chunks instead of allocating the whole line, and returning `true` from
+    /// `visit` stops before reading more of the file. Returns `Ok(true)` when
+    /// all requested lines were visited, `Ok(false)` when stopped early, or
+    /// `Err` after a read error (also recorded in [`Self::status`]).
+    pub fn stream_lines<F>(
+        &mut self,
+        start: usize,
+        count: usize,
+        mut visit: F,
+    ) -> Result<bool, String>
+    where
+        F: FnMut(usize, &str, bool) -> bool,
+    {
+        if count == 0 {
+            return Ok(true);
+        }
+        let visible = self.line_count();
+        if start >= visible {
+            return Ok(true);
+        }
+        let end_visible = start.saturating_add(count).min(visible);
+        let absolute_start = self.display_base.saturating_add(start);
+        let absolute_end = self.display_base.saturating_add(end_visible);
+        let absolute_count = absolute_end - absolute_start;
+        let result: Result<bool, String> = match &mut self.content {
+            Content::Gzip(gzip) => {
+                if absolute_start >= gzip.lines.len() {
+                    Ok(true)
+                } else {
+                    let end = absolute_start
+                        .saturating_add(absolute_count)
+                        .min(gzip.lines.len());
+                    let mut stopped = false;
+                    for (offset, line) in gzip.lines[absolute_start..end].iter().enumerate() {
+                        if emit_text_chunks(start + offset, line, &mut visit) {
+                            stopped = true;
+                            break;
+                        }
+                    }
+                    Ok(!stopped)
+                }
+            }
+            Content::Loading(loading) => {
+                if absolute_start >= loading.tail_lines.len() {
+                    Ok(true)
+                } else {
+                    let end = absolute_start
+                        .saturating_add(absolute_count)
+                        .min(loading.tail_lines.len());
+                    let mut stopped = false;
+                    for (offset, line) in loading.tail_lines[absolute_start..end].iter().enumerate()
+                    {
+                        if emit_text_chunks(start + offset, line, &mut visit) {
+                            stopped = true;
+                            break;
+                        }
+                    }
+                    Ok(!stopped)
+                }
+            }
+            Content::Waiting => Ok(true),
+            Content::Plain(plain) => {
+                if absolute_start >= plain.line_count {
+                    Ok(true)
+                } else {
+                    let Some(file) = self.file.as_ref() else {
+                        return Ok(true);
+                    };
+                    let end = absolute_end.min(plain.line_count);
+                    let kind = self.encoding;
+                    let mut index = absolute_start;
+                    let mut stopped = false;
+                    let mut error: Option<String> = None;
+                    while index < end && !stopped {
+                        let Some((block, checkpoint, end_offset, end_line)) =
+                            plain.block_for(index)
+                        else {
+                            break;
+                        };
+                        let span = end_offset.saturating_sub(checkpoint.offset);
+                        if span <= MAX_CACHEABLE_BLOCK_BYTES {
+                            if plain.cache.get(block).is_none() {
+                                match plain.read_block(file, kind, block, checkpoint, end_offset) {
+                                    Ok(lines) => plain.cache.insert(block, lines),
+                                    Err(err) => {
+                                        error = Some(err);
+                                        break;
+                                    }
+                                }
+                            }
+                            let Some(block_lines) = plain.cache.get(block) else {
+                                break;
+                            };
+                            let local = index.saturating_sub(checkpoint.line);
+                            if local >= block_lines.len() {
+                                break;
+                            }
+                            let take = (end - index).min(block_lines.len() - local);
+                            for offset in 0..take {
+                                let absolute = index + offset;
+                                let visible_index = start + (absolute - absolute_start);
+                                if emit_text_chunks(
+                                    visible_index,
+                                    &block_lines[local + offset],
+                                    &mut visit,
+                                ) {
+                                    stopped = true;
+                                    break;
+                                }
+                            }
+                            index += take;
+                        } else {
+                            let local_start = index.saturating_sub(checkpoint.line);
+                            let local_end = end.min(end_line).saturating_sub(checkpoint.line);
+                            let take = local_end.saturating_sub(local_start);
+                            if take == 0 {
+                                break;
+                            }
+                            let mut visible_cursor = start + (index - absolute_start);
+                            let mut emitted = 0usize;
+                            let mut inner_stopped = false;
+                            let stream = encoding::stream_range_lines(
+                                file,
+                                kind,
+                                checkpoint.offset,
+                                end_offset,
+                                local_start,
+                                take,
+                                |text, is_last| {
+                                    if text.is_empty() {
+                                        if !is_last {
+                                            return true;
+                                        }
+                                        let stop = visit(visible_cursor, "", true);
+                                        visible_cursor += 1;
+                                        emitted += 1;
+                                        if stop {
+                                            inner_stopped = true;
+                                            return false;
+                                        }
+                                        return true;
+                                    }
+                                    let mut pos = 0usize;
+                                    while pos < text.len() {
+                                        let mut cut = (pos + STREAM_CHUNK_BYTES).min(text.len());
+                                        while cut < text.len() && !text.is_char_boundary(cut) {
+                                            cut -= 1;
+                                        }
+                                        if cut == pos {
+                                            cut = text[pos..]
+                                                .char_indices()
+                                                .nth(1)
+                                                .map_or(text.len(), |(offset, _)| pos + offset);
+                                        }
+                                        let piece_is_last = is_last && cut == text.len();
+                                        let stop =
+                                            visit(visible_cursor, &text[pos..cut], piece_is_last);
+                                        if piece_is_last {
+                                            visible_cursor += 1;
+                                            emitted += 1;
+                                        }
+                                        if stop {
+                                            inner_stopped = true;
+                                            return false;
+                                        }
+                                        pos = cut;
+                                    }
+                                    true
+                                },
+                            );
+                            match stream {
+                                Ok(_) => {
+                                    if inner_stopped {
+                                        stopped = true;
+                                        break;
+                                    }
+                                    index += emitted;
+                                    if emitted < take {
+                                        break;
+                                    }
+                                }
+                                Err(err) => {
+                                    error = Some(format!("read failed: {err}"));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    match error {
+                        Some(err) => Err(err),
+                        None => Ok(!stopped),
+                    }
+                }
+            }
+        };
+        match result {
+            Ok(complete) => Ok(complete),
+            Err(err) => {
+                self.error = Some(err.clone());
+                Err(err)
+            }
+        }
+    }
+
     /// Polls for appended data, truncation, replacement/rotation, missing files,
     /// and (for wildcard monitors) the newest matching file. Returns `true` when
     /// the view may have changed. Cheap when nothing changed.
@@ -1281,6 +1493,36 @@ impl Plain {
         self.cache.clear();
         Ok(())
     }
+}
+
+/// Feeds one stored line to `visit` in bounded chunks; returns true when
+/// `visit` requested an early stop.
+fn emit_text_chunks<F>(index: usize, text: &str, visit: &mut F) -> bool
+where
+    F: FnMut(usize, &str, bool) -> bool,
+{
+    if text.len() <= STREAM_CHUNK_BYTES {
+        return visit(index, text, true);
+    }
+    let mut pos = 0usize;
+    while pos < text.len() {
+        let mut end = (pos + STREAM_CHUNK_BYTES).min(text.len());
+        while end < text.len() && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        if end == pos {
+            end = text[pos..]
+                .char_indices()
+                .nth(1)
+                .map_or(text.len(), |(offset, _)| pos + offset);
+        }
+        let is_last = end == text.len();
+        if visit(index, &text[pos..end], is_last) {
+            return true;
+        }
+        pos = end;
+    }
+    false
 }
 
 fn push_checkpoint(checkpoints: &mut Vec<Checkpoint>, line: usize, offset: u64) {
@@ -2708,5 +2950,96 @@ mod tests {
         assert!(displayed[1].ends_with('…'));
         assert!(displayed[1].len() <= DISPLAY_LINE_MAX_BYTES + '…'.len_utf8());
         assert_eq!(displayed[2], "second");
+    }
+
+    #[test]
+    fn stream_lines_chunks_giant_line_and_stops_early() {
+        let dir = TempDir::new("stream-chunks");
+        let path = dir.file("giant.log");
+        let giant_len = (2 * MAX_CHECKPOINT_BYTES + 4096) as usize;
+        let mut content = String::with_capacity(giant_len + 128);
+        content.push_str(&"a".repeat(giant_len));
+        content.push_str("NEEDLE");
+        content.push_str(&"b".repeat(100));
+        content.push('\n');
+        content.push_str("tail\n");
+        fs::write(&path, content).unwrap();
+
+        let mut log = LogFile::open(&path).unwrap();
+        assert_eq!(log.line_count(), 2);
+
+        let mut chunks: Vec<(usize, usize, bool)> = Vec::new();
+        let complete = log
+            .stream_lines(0, 2, |line, text, is_last| {
+                chunks.push((line, text.len(), is_last));
+                false
+            })
+            .unwrap();
+        assert!(complete);
+        let line0: Vec<_> = chunks.iter().filter(|chunk| chunk.0 == 0).collect();
+        assert!(line0.len() > 2, "giant line must stream in multiple chunks");
+        assert!(
+            chunks.iter().all(|chunk| chunk.1 <= STREAM_CHUNK_BYTES),
+            "chunks must stay bounded"
+        );
+        assert!(line0[..line0.len() - 1].iter().all(|chunk| !chunk.2));
+        assert!(line0.last().unwrap().2);
+        assert_eq!(
+            line0.iter().map(|chunk| chunk.1).sum::<usize>(),
+            giant_len + "NEEDLE".len() + 100
+        );
+        let line1: Vec<_> = chunks.iter().filter(|chunk| chunk.0 == 1).collect();
+        assert_eq!(line1.len(), 1);
+        assert!(line1[0].2);
+
+        let mut visited = 0usize;
+        let complete = log
+            .stream_lines(0, 2, |line, text, _is_last| {
+                visited += 1;
+                assert_eq!(line, 0);
+                assert!(!text.is_empty());
+                true
+            })
+            .unwrap();
+        assert!(!complete);
+        assert_eq!(visited, 1, "stopping on the first chunk must skip the rest");
+    }
+
+    #[test]
+    fn stream_lines_streams_giant_utf16_line() {
+        let dir = TempDir::new("stream-utf16");
+        let path = dir.file("giant-utf16.log");
+        let long_chars = (MAX_CACHEABLE_BLOCK_BYTES as usize / 2) + 4096;
+        let mut bytes = utf16_le("first\r\n");
+        for _ in 0..long_chars {
+            bytes.extend_from_slice(&0x0061u16.to_le_bytes());
+        }
+        for unit in "NEEDLE\r\ntail\r\n".encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        fs::write(&path, bytes).unwrap();
+
+        let mut log = LogFile::open(&path).unwrap();
+        assert_eq!(log.status().encoding, EncodingKind::Utf16Le);
+        assert_eq!(log.line_count(), 3);
+        let mut line_lens = [0usize; 3];
+        let mut max_chunk = 0usize;
+        let mut line1_chunks = 0usize;
+        let complete = log
+            .stream_lines(0, 3, |line, text, _is_last| {
+                line_lens[line] += text.len();
+                max_chunk = max_chunk.max(text.len());
+                if line == 1 {
+                    line1_chunks += 1;
+                }
+                false
+            })
+            .unwrap();
+        assert!(complete);
+        assert_eq!(line_lens[0], "first".len());
+        assert_eq!(line_lens[1], long_chars + "NEEDLE".len());
+        assert_eq!(line_lens[2], "tail".len());
+        assert!(line1_chunks > 1);
+        assert!(max_chunk <= STREAM_CHUNK_BYTES);
     }
 }
