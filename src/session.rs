@@ -114,7 +114,7 @@ pub fn remove_unavailable_views(config: &mut SessionConfig) -> Vec<PathBuf> {
     let mut skipped = Vec::new();
     let mut new_selected = None;
     for (index, view) in config.views.drain(..).enumerate() {
-        if view.path.exists() {
+        if view.path.exists() || crate::engine::wildcard::has_wildcard(&view.path) {
             if index == selected {
                 new_selected = Some(kept.len());
             }
@@ -544,6 +544,29 @@ mod tests {
         assert_eq!(remove_unavailable_views(&mut config).len(), 1);
         assert!(config.views.is_empty());
         assert_eq!(config.selected_tab, 0);
+    }
+
+    #[test]
+    fn wildcard_monitors_survive_missing_file_cleanup() {
+        let dir = TempDir::new();
+        let star = dir.path.join("service-*.log");
+        let question = dir.path.join("worker-?.log");
+        let missing = dir.path.join("gone.log");
+        let mut config = SessionConfig {
+            views: vec![
+                ViewConfig::new(&star),
+                ViewConfig::new(&question),
+                ViewConfig::new(&missing),
+            ],
+            selected_tab: 1,
+            ..SessionConfig::default()
+        };
+        let skipped = remove_unavailable_views(&mut config);
+        assert_eq!(skipped, vec![missing]);
+        assert_eq!(config.views.len(), 2);
+        assert_eq!(config.views[0].path, star);
+        assert_eq!(config.views[1].path, question);
+        assert_eq!(config.selected_tab, 1);
     }
 
     #[test]

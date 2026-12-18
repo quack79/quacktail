@@ -12,7 +12,7 @@ use eframe::egui::{self, Key, Modifiers, Ui};
 use crate::actions::{Action, ActionId, ActionRegistry, Menu, MenuPlacement, Shortcut};
 use crate::config::{LayoutMode, ViewConfig, ViewDefaults};
 use crate::engine::watch::LogWatcher;
-use crate::engine::LogFile;
+use crate::engine::{EncodingKind, LogFile};
 use crate::filter::FilterIndex;
 use crate::highlight::{ActivityTracker, Highlighter};
 use crate::ui::find::FindState;
@@ -99,6 +99,16 @@ impl Tab {
     }
 
     pub(crate) fn display_name(&self) -> String {
+        if let Some(pattern) = self.log.wildcard_pattern() {
+            let pattern_name = file_name_or_display(pattern);
+            if self.log.is_waiting_for_files() {
+                return format!("{pattern_name} (waiting)");
+            }
+            if let Some(current) = self.log.current_file() {
+                return format!("{pattern_name} → {}", file_name_or_display(current));
+            }
+            return format!("{pattern_name} (waiting)");
+        }
         let file_name = match self.path.file_name() {
             Some(name) => name.to_string_lossy().into_owned(),
             None => self.path.display().to_string(),
@@ -123,6 +133,38 @@ impl Tab {
             name
         }
     }
+}
+
+fn file_name_or_display(path: &std::path::Path) -> String {
+    match path.file_name() {
+        Some(name) => name.to_string_lossy().into_owned(),
+        None => path.display().to_string(),
+    }
+}
+
+fn config_encoding(config: &ViewConfig) -> Option<EncodingKind> {
+    config
+        .encoding
+        .as_deref()
+        .and_then(EncodingKind::from_label)
+}
+
+fn open_config_log(config: &ViewConfig) -> Result<LogFile, String> {
+    LogFile::open_lazy_with_encoding(&config.path, config_encoding(config))
+}
+
+/// Replaces a tab's view options and re-applies its saved encoding when the
+/// running log uses a different override.
+fn apply_view_config(tab: &mut Tab, config: ViewConfig) {
+    let encoding = config_encoding(&config);
+    tab.config = config;
+    if tab.log.forced_encoding() != encoding {
+        tab.log.set_encoding(encoding);
+        tab.config.encoding = encoding.map(|kind| kind.label().to_owned());
+        tab.view.highlight_row = None;
+    }
+    tab.highlighter = Highlighter::new(&tab.config.keywords);
+    tab.view.row_cache.clear();
 }
 
 /// Worker thread awaiting the native file dialog so the UI never blocks on it.
@@ -187,14 +229,12 @@ impl UiState {
     pub(crate) fn open_tab_with_config(&mut self, config: ViewConfig) -> Result<usize, String> {
         let path = config.path.clone();
         if let Some(index) = self.tabs.iter().position(|tab| tab.path == path) {
-            self.tabs[index].config = config;
-            self.tabs[index].highlighter = Highlighter::new(&self.tabs[index].config.keywords);
-            self.tabs[index].view.row_cache.clear();
+            apply_view_config(&mut self.tabs[index], config);
             self.activate_tab(index);
             self.open_error = None;
             return Ok(index);
         }
-        match LogFile::open_lazy(&path) {
+        match open_config_log(&config) {
             Ok(log) => {
                 self.next_tab_id += 1;
                 let id = self.next_tab_id;
@@ -576,6 +616,7 @@ pub(crate) fn tab_bar_ui(ui: &mut Ui, state: &mut UiState) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn moved_index_adjusts_for_moves() {
@@ -599,6 +640,92 @@ mod tests {
         assert!(!reorder_vec(&mut items, 1, 1));
         assert!(!reorder_vec(&mut items, 0, 9));
         assert_eq!(items, vec!["b", "d", "c", "a"]);
+    }
+
+    #[test]
+    fn wildcard_tab_title_shows_pattern_current_file_and_waiting() {
+        let dir = std::env::temp_dir().join(format!(
+            "quacktail-tabs-wildcard-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let pattern = dir.join("service-*.log");
+        let log = LogFile::open_lazy_with_encoding(&pattern, None).unwrap();
+        let mut tab = Tab::new(1, pattern.clone(), log, None, ViewConfig::new(&pattern));
+        assert_eq!(tab.display_name(), "service-*.log (waiting)");
+
+        let current = dir.join("service-1.log");
+        fs::write(&current, "one\n").unwrap();
+        tab.log.poll();
+        assert_eq!(tab.display_name(), "service-*.log → service-1.log");
+        while tab.log.status().indexing {
+            tab.log.poll();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        fs::remove_file(&current).unwrap();
+        tab.log.poll();
+        assert_eq!(tab.display_name(), "service-*.log (waiting)");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encoding_restore_opens_with_saved_override() {
+        let dir = std::env::temp_dir().join(format!(
+            "quacktail-tabs-encoding-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("utf16.log");
+        let mut bytes = Vec::new();
+        for unit in "first\nsecond\n".encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        fs::write(&path, bytes).unwrap();
+
+        let mut config = ViewConfig::new(&path);
+        config.encoding = Some("UTF-16 LE".to_owned());
+        let log = open_config_log(&config).unwrap();
+        assert_eq!(log.forced_encoding(), Some(EncodingKind::Utf16Le));
+        assert_eq!(log.status().encoding, EncodingKind::Utf16Le);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn encoding_restore_updates_reused_tab() {
+        let dir = std::env::temp_dir().join(format!(
+            "quacktail-tabs-reuse-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("log.txt");
+        fs::write(&path, "hello\n").unwrap();
+        let log = LogFile::open_lazy(&path).unwrap();
+        let mut tab = Tab::new(1, path.clone(), log, None, ViewConfig::new(&path));
+        assert_eq!(tab.log.forced_encoding(), None);
+
+        let mut config = ViewConfig::new(&path);
+        config.encoding = Some("UTF-16 LE".to_owned());
+        apply_view_config(&mut tab, config);
+        assert_eq!(tab.log.forced_encoding(), Some(EncodingKind::Utf16Le));
+        assert_eq!(tab.config.encoding.as_deref(), Some("UTF-16 LE"));
+
+        apply_view_config(&mut tab, ViewConfig::new(&path));
+        assert_eq!(tab.log.forced_encoding(), None);
+        assert_eq!(tab.config.encoding, None);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
