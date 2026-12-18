@@ -16,10 +16,10 @@ const APP_NAME: &str = "QuackTail";
 const COPYRIGHT: &str = "Copyright (c) 2026 quack79";
 const LICENSE: &str = "Licensed under the GNU General Public License v3.0 only (GPL-3.0-only).";
 const SOURCE_LABEL: &str = "Source code";
-const SOURCE_URL: &str = "https://github.com/quack79/quacktail-rs";
+const SOURCE_URL: &str = "https://github.com/quack79/quacktail";
 const LICENSES_LABEL: &str = "Third-party licences";
 const LICENSES_URL: &str =
-    "https://github.com/quack79/quacktail-rs/blob/main/THIRD-PARTY-LICENSES.html";
+    "https://github.com/quack79/quacktail/blob/main/THIRD-PARTY-LICENSES.html";
 
 fn open_about(state: &mut UiState) {
     state.ctx.data_mut(|d| {

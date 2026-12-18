@@ -1,4 +1,4 @@
-# Tag release: on a v* tag pushed to quack79/quacktail-rs, validate the tag
+# Tag release: on a v* tag pushed to quack79/quacktail, validate the tag
 # against Cargo.toml, build the portable Windows x64 zip plus SHA256SUMS.txt
 # via scripts/package.ps1, upload both as artifacts, and create a DRAFT
 # GitHub Release with both files attached (publishing stays manual).
@@ -56,7 +56,7 @@ jobs:
           if-no-files-found: error
 
       - name: Draft GitHub Release
-        if: github.event_name == 'push' && github.repository == 'quack79/quacktail-rs'
+        if: github.event_name == 'push' && github.repository == 'quack79/quacktail'
         shell: pwsh
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

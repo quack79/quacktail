@@ -1,6 +1,6 @@
 # QuackTail
 
-[![CI](https://github.com/quack79/quacktail-rs/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/quack79/quacktail-rs/actions/workflows/ci.yml)
+[![CI](https://github.com/quack79/quacktail/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/quack79/quacktail/actions/workflows/ci.yml)
 
 QuackTail v1.0 is a full rewrite in Rust + egui/eframe of QuackTail, the
 Windows log-tail viewer. It replaces the C#/WinForms QuackTail 3.x line and is

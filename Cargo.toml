@@ -5,7 +5,8 @@ edition = "2021"
 rust-version = "1.95"
 description = "Windows Tail Utility to Monitor Trace Log Files"
 license = "GPL-3.0-only"
-repository = "https://github.com/quack79/quacktail-rs"
+repository = "https://github.com/quack79/quacktail"
+homepage = "https://github.com/quack79/quacktail"
 publish = false
 build = "build.rs"
 
