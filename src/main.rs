@@ -6,6 +6,7 @@ use std::time::Instant;
 
 use eframe::egui;
 use quacktail::app;
+use quacktail::platform::logging;
 
 /// RGBA window icon decoded from the bundled 256×256 PNG at compile time.
 fn window_icon() -> egui::IconData {
@@ -19,6 +20,11 @@ fn window_icon() -> egui::IconData {
 }
 
 fn main() -> eframe::Result {
+    logging::install_panic_hook();
+    logging::info(&format!(
+        "QuackTail {} starting",
+        quacktail::platform::VERSION
+    ));
     let started = Instant::now();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -32,7 +38,7 @@ fn main() -> eframe::Result {
     };
     // Any positional arguments are opened as tabs at startup.
     let paths: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
-    eframe::run_native(
+    let result = eframe::run_native(
         "QuackTail",
         options,
         Box::new(move |cc| {
@@ -43,5 +49,10 @@ fn main() -> eframe::Result {
             app.open_files(paths);
             Ok(Box::new(app))
         }),
-    )
+    );
+    if let Err(error) = &result {
+        logging::error(&format!("window failed: {error}"));
+    }
+    logging::info("QuackTail exiting");
+    result
 }

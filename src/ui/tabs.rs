@@ -143,7 +143,9 @@ impl UiState {
                 self.ctx.request_repaint();
             }
             Err(error) => {
-                self.open_error = Some(format!("Could not open {}: {error}", path.display()));
+                let message = format!("Could not open {}: {error}", path.display());
+                crate::platform::logging::error(&message);
+                self.open_error = Some(message);
             }
         }
     }

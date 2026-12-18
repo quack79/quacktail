@@ -6,6 +6,7 @@ pub mod app;
 pub mod config;
 pub mod engine;
 pub mod highlight;
+pub mod platform;
 pub mod search;
 pub mod settings;
 pub mod ui;
