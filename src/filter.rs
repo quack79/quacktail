@@ -1,0 +1,684 @@
+// SPDX-License-Identifier: GPL-3.0-only
+//! Filtered line index for the quick keyword bar.
+//!
+//! [`FilterIndex::start`] builds a display-row -> file-line map in a background
+//! thread. Each matching line costs 4 bytes (`u32` file line number). While the
+//! log is followed, the worker polls its own reader, tests appended lines and
+//! appends their indices to the map; rotation, truncation and in-place rewrites
+//! rebuild the map. Frames never block on scanning a large file: poll
+//! [`FilterIndex::progress`] / [`FilterIndex::is_building`] for progress.
+//!
+//! ```ignore
+//! let filter = FilterIndex::start(&tab.log, FilterSpec::keyword("error", false, false))?;
+//! let display_rows = filter.len();
+//! let file_line = filter.display_to_file(row);
+//! ```
+
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::JoinHandle;
+use std::time::Duration;
+
+use regex::{Regex, RegexBuilder};
+
+use crate::engine::LogFile;
+
+/// How often the background worker checks the source for appended lines or a
+/// rotation when nobody called [`FilterIndex::trigger`].
+const POLL_INTERVAL: Duration = Duration::from_millis(200);
+/// Lines decoded per batch while scanning; keeps progress smooth and locks short.
+const SCAN_BATCH_LINES: usize = 2048;
+
+/// Match criteria for a filtered line index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FilterSpec {
+    pub pattern: String,
+    pub is_regex: bool,
+    pub case_sensitive: bool,
+    pub invert: bool,
+}
+
+impl FilterSpec {
+    /// Plain substring filter (case-insensitive unless `case_sensitive`).
+    pub fn keyword(pattern: impl Into<String>, case_sensitive: bool, invert: bool) -> Self {
+        Self {
+            pattern: pattern.into(),
+            is_regex: false,
+            case_sensitive,
+            invert,
+        }
+    }
+
+    /// Regular-expression filter; compile errors are reported by [`Self::compile`].
+    pub fn regex(pattern: impl Into<String>, case_sensitive: bool, invert: bool) -> Self {
+        Self {
+            pattern: pattern.into(),
+            is_regex: true,
+            case_sensitive,
+            invert,
+        }
+    }
+
+    /// Compiles the pattern. An invalid regular expression returns a message.
+    pub fn compile(&self) -> Result<LineMatcher, String> {
+        let source = if self.is_regex {
+            self.pattern.clone()
+        } else {
+            regex::escape(&self.pattern)
+        };
+        let regex = RegexBuilder::new(&source)
+            .case_insensitive(!self.case_sensitive)
+            .build()
+            .map_err(|err| format!("invalid filter pattern {:?}: {err}", self.pattern))?;
+        Ok(LineMatcher {
+            regex,
+            invert: self.invert,
+        })
+    }
+}
+
+/// Compiled line predicate used by [`FilterIndex`].
+#[derive(Debug, Clone)]
+pub struct LineMatcher {
+    regex: Regex,
+    invert: bool,
+}
+
+impl LineMatcher {
+    /// Whether `line` should be displayed under the filter (`invert` negates
+    /// the pattern match).
+    pub fn matches(&self, line: &str) -> bool {
+        self.regex.is_match(line) != self.invert
+    }
+}
+
+struct MapState {
+    /// File line numbers of matching lines, in display order. 4 bytes/match.
+    matches: Vec<u32>,
+    /// Number of file lines from the start of the file reflected in `matches`.
+    source_lines: usize,
+    error: Option<String>,
+}
+
+struct Shared {
+    map: Mutex<MapState>,
+    /// Progress in `0.0..=1.0` stored as `f32` bits.
+    progress: AtomicU32,
+    building: AtomicBool,
+    stop: AtomicBool,
+}
+
+impl Shared {
+    fn new() -> Self {
+        Self {
+            map: Mutex::new(MapState {
+                matches: Vec::new(),
+                source_lines: 0,
+                error: None,
+            }),
+            progress: AtomicU32::new(0.0f32.to_bits()),
+            building: AtomicBool::new(true),
+            stop: AtomicBool::new(false),
+        }
+    }
+
+    fn map(&self) -> MutexGuard<'_, MapState> {
+        self.map
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn set_progress(&self, progress: f32) {
+        self.progress
+            .store(progress.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
+    }
+
+    fn clear_for_rebuild(&self) {
+        let mut map = self.map();
+        map.matches.clear();
+        map.source_lines = 0;
+        map.error = None;
+        self.building.store(true, Ordering::Release);
+        self.set_progress(0.0);
+    }
+}
+
+/// Background display-row -> file-line map for one filter spec.
+pub struct FilterIndex {
+    spec: FilterSpec,
+    shared: Arc<Shared>,
+    trigger: mpsc::Sender<()>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl FilterIndex {
+    /// Starts building a filtered index for `log`.
+    ///
+    /// Fails with `Err` when `spec` is an invalid regex, when the file is still
+    /// being indexed (`log.is_indexing()`), or when the worker cannot start.
+    /// The scan runs on a background thread; this call does not read the log.
+    pub fn start(log: &LogFile, spec: FilterSpec) -> Result<FilterIndex, String> {
+        let matcher = spec.compile()?;
+        if log.is_indexing() {
+            return Err("file is still indexing".to_owned());
+        }
+        let source = log.clone_for_search()?;
+        let shared = Arc::new(Shared::new());
+        let (trigger, trigger_rx) = mpsc::channel::<()>();
+        let worker_shared = Arc::clone(&shared);
+        let worker = std::thread::Builder::new()
+            .name("quacktail-filter".to_owned())
+            .spawn(move || worker_loop(source, matcher, worker_shared, trigger_rx))
+            .map_err(|err| format!("spawn filter worker failed: {err}"))?;
+        Ok(FilterIndex {
+            spec,
+            shared,
+            trigger,
+            worker: Some(worker),
+        })
+    }
+
+    /// The filter criteria used for this index.
+    pub fn spec(&self) -> &FilterSpec {
+        &self.spec
+    }
+
+    /// Number of matching display rows currently in the map.
+    pub fn len(&self) -> usize {
+        self.shared.map().matches.len()
+    }
+
+    /// Whether no lines match the filter so far.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Maps a filtered display row to its 0-based file line number.
+    pub fn display_to_file(&self, display_row: usize) -> Option<usize> {
+        self.shared
+            .map()
+            .matches
+            .get(display_row)
+            .map(|&line| line as usize)
+    }
+
+    /// Build progress in `0.0..=1.0`; `1.0` when the current build is complete.
+    pub fn progress(&self) -> f32 {
+        f32::from_bits(self.shared.progress.load(Ordering::Relaxed))
+    }
+
+    /// Whether an initial or rebuild scan is still running.
+    pub fn is_building(&self) -> bool {
+        self.shared.building.load(Ordering::Acquire)
+    }
+
+    /// Number of file lines from the start of the file currently represented in
+    /// the map (kept up to date as appended lines are processed).
+    pub fn source_lines(&self) -> usize {
+        self.shared.map().source_lines
+    }
+
+    /// Last fatal filter error (for example a read failure), if any.
+    pub fn error(&self) -> Option<String> {
+        self.shared.map().error.clone()
+    }
+
+    /// Wakes the background worker to check for changes immediately instead of
+    /// waiting for its next poll tick.
+    pub fn trigger(&self) {
+        let _ = self.trigger.send(());
+    }
+}
+
+impl Drop for FilterIndex {
+    fn drop(&mut self) {
+        self.shared.stop.store(true, Ordering::Release);
+        let _ = self.trigger.send(());
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn worker_loop(
+    mut source: LogFile,
+    matcher: LineMatcher,
+    shared: Arc<Shared>,
+    trigger_rx: mpsc::Receiver<()>,
+) {
+    let mut generation = source.reload_generation();
+    let mut synced_lines = 0usize;
+    let mut ok = full_rebuild(&mut source, &matcher, &shared, &mut synced_lines, 0.0);
+
+    while ok && !shared.stop.load(Ordering::Acquire) {
+        match trigger_rx.recv_timeout(POLL_INTERVAL) {
+            Ok(()) | Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => break,
+        }
+        if shared.stop.load(Ordering::Acquire) {
+            break;
+        }
+        let changed = source.poll();
+        if shared.stop.load(Ordering::Acquire) {
+            break;
+        }
+
+        if source.reload_generation() != generation {
+            generation = source.reload_generation();
+            shared.clear_for_rebuild();
+            synced_lines = 0;
+            let waited = wait_for_source_index(&mut source, &shared);
+            if shared.stop.load(Ordering::Acquire) {
+                break;
+            }
+            ok = full_rebuild(
+                &mut source,
+                &matcher,
+                &shared,
+                &mut synced_lines,
+                if waited { 0.5 } else { 0.0 },
+            );
+        } else if source.line_count() < synced_lines {
+            shared.clear_for_rebuild();
+            synced_lines = 0;
+            ok = full_rebuild(&mut source, &matcher, &shared, &mut synced_lines, 0.0);
+        } else if changed || source.line_count() > synced_lines {
+            if source.is_indexing() {
+                shared.clear_for_rebuild();
+                synced_lines = 0;
+                let waited = wait_for_source_index(&mut source, &shared);
+                if shared.stop.load(Ordering::Acquire) {
+                    break;
+                }
+                ok = full_rebuild(
+                    &mut source,
+                    &matcher,
+                    &shared,
+                    &mut synced_lines,
+                    if waited { 0.5 } else { 0.0 },
+                );
+            } else {
+                let target = source.line_count();
+                let progressed = scan_range(
+                    &mut source,
+                    &matcher,
+                    &shared,
+                    &mut synced_lines,
+                    target,
+                    None,
+                );
+                if progressed {
+                    shared.set_progress(1.0);
+                }
+            }
+        }
+    }
+
+    shared.building.store(false, Ordering::Release);
+    if ok {
+        shared.set_progress(1.0);
+    }
+}
+
+/// Waits for a lazily reloaded source to finish its background index, reporting
+/// the first half of the progress bar from the indexer.
+fn wait_for_source_index(source: &mut LogFile, shared: &Shared) -> bool {
+    let mut waited = false;
+    while source.is_indexing() {
+        if shared.stop.load(Ordering::Acquire) {
+            return waited;
+        }
+        waited = true;
+        source.poll();
+        if !source.is_indexing() {
+            break;
+        }
+        shared.set_progress(source.index_progress() * 0.5);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    waited
+}
+
+/// Clears the map and scans the whole source into it. Returns `false` on a
+/// fatal read error or when the worker is stopped.
+fn full_rebuild(
+    source: &mut LogFile,
+    matcher: &LineMatcher,
+    shared: &Shared,
+    synced_lines: &mut usize,
+    progress_base: f32,
+) -> bool {
+    shared.clear_for_rebuild();
+    shared.set_progress(progress_base);
+    *synced_lines = 0;
+    let target = source.line_count();
+    let ok = scan_range(
+        source,
+        matcher,
+        shared,
+        synced_lines,
+        target,
+        Some((progress_base, 1.0)),
+    );
+    shared.building.store(false, Ordering::Release);
+    if ok {
+        shared.set_progress(1.0);
+    }
+    ok
+}
+
+/// Scans file lines `[*synced_lines, target)` in batches, appending matches to
+/// the shared map. `progress_range` maps scan completion onto a slice of the
+/// progress bar; `None` leaves progress at `1.0` for small appends.
+fn scan_range(
+    source: &mut LogFile,
+    matcher: &LineMatcher,
+    shared: &Shared,
+    synced_lines: &mut usize,
+    target: usize,
+    progress_range: Option<(f32, f32)>,
+) -> bool {
+    let mut cursor = *synced_lines;
+    if cursor > target {
+        return false;
+    }
+    while cursor < target {
+        if shared.stop.load(Ordering::Acquire) {
+            return false;
+        }
+        let count = (target - cursor).min(SCAN_BATCH_LINES);
+        let lines = source.lines(cursor, count);
+        if lines.is_empty() {
+            let message = source
+                .status()
+                .error
+                .unwrap_or_else(|| "filter source is unavailable".to_owned());
+            shared.map().error = Some(message);
+            return false;
+        }
+        let mut matched = Vec::new();
+        for (offset, line) in lines.iter().enumerate() {
+            if matcher.matches(line) {
+                match u32::try_from(cursor + offset) {
+                    Ok(index) => matched.push(index),
+                    Err(_) => {
+                        shared.map().error = Some("file has too many lines to filter".to_owned());
+                        return false;
+                    }
+                }
+            }
+        }
+        let batch_len = lines.len();
+        drop(lines);
+        {
+            let mut map = shared.map();
+            map.matches.extend(matched);
+            map.source_lines = cursor + batch_len;
+            map.error = None;
+        }
+        cursor += batch_len;
+        *synced_lines = cursor;
+        if let Some((base, span)) = progress_range {
+            if target > 0 {
+                let ratio = cursor as f32 / target as f32;
+                shared.set_progress(base + (span - base) * ratio);
+            }
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::{self, OpenOptions};
+    use std::io::Write as _;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::AtomicU64;
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+    static NEXT_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(tag: &str) -> TempDir {
+            let id = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|duration| duration.as_nanos())
+                .unwrap_or(0);
+            let path = std::env::temp_dir().join(format!(
+                "quacktail-filter-{}-{}-{}-{}",
+                tag,
+                std::process::id(),
+                nanos,
+                id
+            ));
+            fs::create_dir_all(&path).expect("create temp dir");
+            TempDir { path }
+        }
+
+        fn file(&self, name: &str) -> PathBuf {
+            self.path.join(name)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn append(path: &Path, bytes: &[u8]) {
+        let mut file = OpenOptions::new()
+            .append(true)
+            .open(path)
+            .expect("open for append");
+        file.write_all(bytes).expect("append");
+        file.flush().expect("flush");
+    }
+
+    fn wait_for<F>(filter: &FilterIndex, timeout: Duration, mut done: F)
+    where
+        F: FnMut(&FilterIndex) -> bool,
+    {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if done(filter) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "filter did not reach expected state (building={}, len={}, source_lines={}, error={:?})",
+                filter.is_building(),
+                filter.len(),
+                filter.source_lines(),
+                filter.error()
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn rows(filter: &FilterIndex) -> Vec<usize> {
+        (0..filter.len())
+            .filter_map(|row| filter.display_to_file(row))
+            .collect()
+    }
+
+    #[test]
+    fn matcher_keyword_regex_case_and_invert() {
+        let insensitive = FilterSpec::keyword("error", false, false)
+            .compile()
+            .unwrap();
+        assert!(insensitive.matches("ERROR: boom"));
+        assert!(insensitive.matches("an error here"));
+        assert!(!insensitive.matches("info: all good"));
+
+        let sensitive = FilterSpec::keyword("Error", true, false).compile().unwrap();
+        assert!(sensitive.matches("Error"));
+        assert!(!sensitive.matches("error"));
+
+        let inverted = FilterSpec::keyword("error", false, true).compile().unwrap();
+        assert!(!inverted.matches("ERROR: boom"));
+        assert!(inverted.matches("info: all good"));
+
+        let regex = FilterSpec::regex(r"^warn\d+:", true, false)
+            .compile()
+            .unwrap();
+        assert!(regex.matches("warn42: something"));
+        assert!(!regex.matches("WARN42: something"));
+        assert!(!regex.matches("x warn1: nope"));
+
+        let empty = FilterSpec::keyword("", false, false).compile().unwrap();
+        assert!(empty.matches("anything"));
+        let inverted_empty = FilterSpec::keyword("", false, true).compile().unwrap();
+        assert!(!inverted_empty.matches("anything"));
+
+        assert!(FilterSpec::regex("((", false, false).compile().is_err());
+    }
+
+    #[test]
+    fn builds_map_with_progress_and_display_mapping() {
+        let dir = TempDir::new("map");
+        let path = dir.file("app.log");
+        fs::write(
+            &path,
+            b"info one\nerror one\nwarn two\nerror two\ninfo three\n",
+        )
+        .unwrap();
+        let log = LogFile::open(&path).unwrap();
+
+        let filter = FilterIndex::start(&log, FilterSpec::keyword("error", false, false)).unwrap();
+        wait_for(&filter, Duration::from_secs(5), |filter| {
+            !filter.is_building()
+        });
+        assert_eq!(filter.error(), None);
+        assert_eq!(filter.progress(), 1.0);
+        assert_eq!(filter.source_lines(), 5);
+        assert_eq!(filter.len(), 2);
+        assert_eq!(filter.display_to_file(0), Some(1));
+        assert_eq!(filter.display_to_file(1), Some(3));
+        assert_eq!(filter.display_to_file(2), None);
+        assert_eq!(rows(&filter), vec![1, 3]);
+    }
+
+    #[test]
+    fn follows_appended_lines_while_running() {
+        let dir = TempDir::new("append");
+        let path = dir.file("app.log");
+        fs::write(&path, b"info one\nerror one\n").unwrap();
+        let log = LogFile::open(&path).unwrap();
+
+        let filter = FilterIndex::start(&log, FilterSpec::keyword("error", false, false)).unwrap();
+        wait_for(&filter, Duration::from_secs(5), |filter| {
+            !filter.is_building()
+        });
+        assert_eq!(rows(&filter), vec![1]);
+
+        append(&path, b"info two\nerror two\nerror three\n");
+        filter.trigger();
+        wait_for(&filter, Duration::from_secs(5), |filter| {
+            filter.len() == 3 && filter.source_lines() == 5
+        });
+        assert_eq!(rows(&filter), vec![1, 3, 4]);
+        assert_eq!(filter.progress(), 1.0);
+    }
+
+    #[test]
+    fn rebuilds_on_same_size_rewrite_and_truncation() {
+        let dir = TempDir::new("rewrite");
+        let path = dir.file("app.log");
+        fs::write(&path, b"error one\ninfo two\n").unwrap();
+        let log = LogFile::open(&path).unwrap();
+
+        let filter = FilterIndex::start(&log, FilterSpec::keyword("error", false, false)).unwrap();
+        wait_for(&filter, Duration::from_secs(5), |filter| {
+            !filter.is_building()
+        });
+        assert_eq!(rows(&filter), vec![0]);
+
+        // Same-size in-place rewrite: old match moves to line 1.
+        fs::write(&path, b"info one\nerror two\n").unwrap();
+        filter.trigger();
+        wait_for(&filter, Duration::from_secs(5), |filter| {
+            !filter.is_building() && rows(filter) == vec![1]
+        });
+
+        // Truncation to a shorter file with no matches.
+        fs::write(&path, b"info only\n").unwrap();
+        filter.trigger();
+        wait_for(&filter, Duration::from_secs(5), |filter| {
+            !filter.is_building() && filter.is_empty() && filter.source_lines() == 1
+        });
+        assert_eq!(filter.source_lines(), 1);
+    }
+
+    #[test]
+    fn rebuilds_on_rotation() {
+        let dir = TempDir::new("rotate");
+        let path = dir.file("app.log");
+        fs::write(&path, b"error one\ninfo two\n").unwrap();
+        let log = LogFile::open(&path).unwrap();
+
+        let filter = FilterIndex::start(&log, FilterSpec::keyword("error", false, false)).unwrap();
+        wait_for(&filter, Duration::from_secs(5), |filter| {
+            !filter.is_building()
+        });
+        assert_eq!(rows(&filter), vec![0]);
+
+        let moved = dir.file("app.log.1");
+        fs::rename(&path, &moved).unwrap();
+        fs::write(&path, b"info one\ninfo two\nerror three\n").unwrap();
+        filter.trigger();
+        wait_for(&filter, Duration::from_secs(5), |filter| {
+            !filter.is_building() && rows(filter) == vec![2]
+        });
+        assert_eq!(filter.source_lines(), 3);
+    }
+
+    #[test]
+    fn large_file_scans_in_background() {
+        let dir = TempDir::new("large");
+        let path = dir.file("large.log");
+        let mut content = String::new();
+        let total = 120_000usize;
+        for i in 0..total {
+            if i % 1000 == 0 {
+                content.push_str(&format!("line {i} ERROR marker\n"));
+            } else {
+                content.push_str(&format!("line {i} info text\n"));
+            }
+        }
+        fs::write(&path, content).unwrap();
+        let log = LogFile::open(&path).unwrap();
+
+        let filter = FilterIndex::start(&log, FilterSpec::keyword("error", false, false)).unwrap();
+        wait_for(&filter, Duration::from_secs(20), |filter| {
+            !filter.is_building()
+        });
+        assert_eq!(filter.len(), total / 1000);
+        assert_eq!(filter.display_to_file(0), Some(0));
+        assert_eq!(filter.display_to_file(1), Some(1000));
+        assert_eq!(filter.source_lines(), total);
+        assert_eq!(filter.progress(), 1.0);
+    }
+
+    #[test]
+    fn start_rejects_invalid_regex_and_indexing_source() {
+        let dir = TempDir::new("errors");
+        let path = dir.file("app.log");
+        fs::write(&path, b"one\ntwo\n").unwrap();
+        let log = LogFile::open(&path).unwrap();
+        assert!(FilterIndex::start(&log, FilterSpec::regex("(", false, false)).is_err());
+
+        let lazy = LogFile::open_lazy(&path).unwrap();
+        let result = FilterIndex::start(&lazy, FilterSpec::keyword("one", false, false));
+        if lazy.is_indexing() {
+            assert!(result.is_err());
+        }
+    }
+}

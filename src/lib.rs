@@ -5,6 +5,7 @@ pub mod actions;
 pub mod app;
 pub mod config;
 pub mod engine;
+pub mod filter;
 pub mod highlight;
 pub mod platform;
 pub mod search;
