@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use eframe::egui;
 use quacktail::app;
-use quacktail::platform::logging;
+use quacktail::platform::{logging, single_instance};
 
 /// RGBA window icon decoded from the bundled 256×256 PNG at compile time.
 fn window_icon() -> egui::IconData {
@@ -25,6 +25,19 @@ fn main() -> eframe::Result {
         "QuackTail {} starting",
         quacktail::platform::VERSION
     ));
+
+    // Any positional arguments are opened as tabs at startup; a second launch
+    // forwards them to the running window and exits.
+    let paths: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    let _instance_guard = match single_instance::acquire(&paths) {
+        Ok(single_instance::Instance::Secondary) => return Ok(()),
+        Ok(single_instance::Instance::Primary(guard)) => Some(guard),
+        Err(error) => {
+            logging::warn(&format!("single-instance unavailable: {error}"));
+            None
+        }
+    };
+
     let started = Instant::now();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -36,8 +49,6 @@ fn main() -> eframe::Result {
             .with_drag_and_drop(true),
         ..Default::default()
     };
-    // Any positional arguments are opened as tabs at startup.
-    let paths: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
     let result = eframe::run_native(
         "QuackTail",
         options,

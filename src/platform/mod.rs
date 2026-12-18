@@ -3,6 +3,7 @@
 //! instance hand-off, update checks and opening links.
 
 pub mod logging;
+pub mod single_instance;
 pub mod update;
 
 /// Opens an http(s) URL in the user's default browser, ignoring failures.
