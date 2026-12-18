@@ -49,6 +49,8 @@ const IDLE_FALLBACK_INTERVAL: Duration = Duration::from_secs(5);
 /// egui schedules delayed repaints slightly early (it subtracts the predicted
 /// frame time), so treat the fallback deadline as due within this slack.
 const FALLBACK_TIMING_SLACK: Duration = Duration::from_millis(50);
+/// Poll cadence while a background activity scan is collecting its result.
+const ACTIVITY_REPAINT_INTERVAL: Duration = Duration::from_millis(50);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Theme {
@@ -294,10 +296,7 @@ impl UiState {
             // Watcher events are drained as one batch: a single poll extends by all
             // appended lines. Tabs without a working watcher (network drives) still
             // ride the fallback tick, and indexing tabs also poll on progress ticks.
-            if !(pending || fallback_due || was_indexing || force_poll) {
-                continue;
-            }
-            if tab.log.poll() {
+            if (pending || fallback_due || was_indexing || force_poll) && tab.log.poll() {
                 quickbar::trigger_filter(tab);
                 // Re-arm the watcher after rotation/truncation reload: on macOS the
                 // kqueue file watch follows the old inode until replaced.
@@ -317,7 +316,12 @@ impl UiState {
                 if line_count < preview_rows || (was_indexing && !tab.log.is_indexing()) {
                     tab.view.row_cache.clear();
                 }
-                if tab.view.highlight_row.is_some_and(|row| row >= line_count) {
+                let display_rows = quickbar::display_row_count(line_count, tab.filter.as_ref());
+                if tab
+                    .view
+                    .highlight_row
+                    .is_some_and(|row| row >= display_rows)
+                {
                     tab.view.highlight_row = None;
                 }
                 if was_indexing && !tab.log.is_indexing() {
@@ -353,6 +357,9 @@ impl UiState {
             }
             if update.counted || update.reset || update.alert {
                 ctx.request_repaint();
+            }
+            if tab.activity.is_busy() {
+                ctx.request_repaint_after(ACTIVITY_REPAINT_INTERVAL);
             }
         }
         find::poll_search_jobs(&mut self.tabs);

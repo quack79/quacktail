@@ -20,7 +20,9 @@ pub mod watch;
 pub mod wildcard;
 
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{self, Read};
+#[cfg(not(any(unix, windows)))]
+use std::io::{Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, TryRecvError};
@@ -32,6 +34,19 @@ use same_file::Handle;
 
 /// Lines between two sparse index checkpoints.
 pub const CHECKPOINT_INTERVAL: usize = 1024;
+
+/// Maximum byte span between two checkpoints. A checkpoint is also recorded
+/// after any line that spans more than this many bytes, which keeps line
+/// loading bounded by bytes even for giant single-line logs.
+const MAX_CHECKPOINT_BYTES: u64 = 1024 * 1024;
+
+/// Plain blocks larger than this are streamed line by line instead of being
+/// decoded and cached as a whole (a giant line still gets its own block).
+const MAX_CACHEABLE_BLOCK_BYTES: u64 = 2 * MAX_CHECKPOINT_BYTES;
+
+/// Maximum original bytes returned per line by [`LogFile::display_lines`] and
+/// [`LogFile::display_line`] (a trailing ellipsis marks truncation).
+pub const DISPLAY_LINE_MAX_BYTES: usize = 16 * 1024;
 
 /// Maximum number of decoded line blocks kept in memory for plain files.
 const MAX_CACHED_BLOCKS: usize = 2;
@@ -137,52 +152,121 @@ enum Content {
 }
 
 struct Plain {
-    /// Byte offset of every `CHECKPOINT_INTERVAL`-th line start (line 0 first).
-    checkpoints: Vec<u64>,
+    /// Sparse line-start checkpoints: every `CHECKPOINT_INTERVAL`-th line plus
+    /// byte-bounded checkpoints (line 0 first).
+    checkpoints: Vec<Checkpoint>,
     line_count: usize,
     /// Number of bytes of the current file reflected in the index.
     indexed_len: u64,
     /// Whether the last indexed line currently lacks a terminating newline.
     unterminated_last: bool,
-    /// Raw bytes at the end of the indexed region, used to notice in-place
+    /// Raw-byte samples across the indexed region, used to notice in-place
     /// rewrites that keep or grow the file length.
-    fingerprint: TailFingerprint,
+    fingerprint: ContentFingerprint,
+    /// Modification time of the indexed revision, used to notice same-size
+    /// rewrites even when the changed bytes are outside the fingerprint samples.
+    modified: Option<SystemTime>,
     cache: BlockCache,
 }
 
-/// Bytes sampled at the end of the indexed region for rewrite detection.
-const FINGERPRINT_BYTES: u64 = 64;
-
-/// Small raw-byte fingerprint of the tail of the indexed content.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-struct TailFingerprint {
-    bytes: Vec<u8>,
+/// A line-start checkpoint: zero-based line index and absolute byte offset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Checkpoint {
+    line: usize,
+    offset: u64,
 }
 
-impl TailFingerprint {
-    fn read(file: &mut File, end: u64) -> std::io::Result<Self> {
-        let len = end.min(FINGERPRINT_BYTES);
-        if len == 0 {
+/// Bytes sampled at each fingerprint offset.
+const FINGERPRINT_BYTES: u64 = 64;
+
+/// Raw-byte samples spread across the indexed region (start, thirds, tail).
+/// Checking several regions catches prefix rewrites that keep the tail intact.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ContentFingerprint {
+    samples: Vec<(u64, Vec<u8>)>,
+}
+
+impl ContentFingerprint {
+    fn read(file: &File, end: u64) -> std::io::Result<Self> {
+        if end == 0 {
             return Ok(Self::default());
         }
-        let mut bytes = vec![0u8; len as usize];
-        file.seek(SeekFrom::Start(end - len))?;
-        file.read_exact(&mut bytes)?;
-        Ok(Self { bytes })
+        let len = end.min(FINGERPRINT_BYTES);
+        let span = end - len;
+        let mut offsets = vec![0, span / 3, (span / 3) * 2, span];
+        offsets.sort_unstable();
+        offsets.dedup();
+        let mut samples = Vec::with_capacity(offsets.len());
+        for offset in offsets {
+            let mut bytes = vec![0u8; len as usize];
+            read_exact_at(file, offset, &mut bytes)?;
+            samples.push((offset, bytes));
+        }
+        Ok(Self { samples })
     }
 
-    fn matches(&self, file: &mut File, end: u64) -> std::io::Result<bool> {
-        if self.bytes.is_empty() {
+    fn matches(&self, file: &File, end: u64) -> std::io::Result<bool> {
+        if self.samples.is_empty() {
             return Ok(true);
         }
-        if end < self.bytes.len() as u64 {
-            return Ok(false);
+        let mut bytes = Vec::new();
+        for (offset, expected) in &self.samples {
+            let len = expected.len() as u64;
+            if offset.saturating_add(len) > end || end < len {
+                return Ok(false);
+            }
+            bytes.resize(expected.len(), 0);
+            read_exact_at(file, *offset, &mut bytes)?;
+            if bytes != *expected {
+                return Ok(false);
+            }
         }
-        let mut bytes = vec![0u8; self.bytes.len()];
-        file.seek(SeekFrom::Start(end - self.bytes.len() as u64))?;
-        file.read_exact(&mut bytes)?;
-        Ok(bytes == self.bytes)
+        Ok(true)
     }
+}
+
+/// Reads exactly `buf.len()` bytes at `offset` without changing the shared
+/// seek position (multiple cloned readers can share one open file description).
+pub(crate) fn read_exact_at(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        let read = read_some_at(file, offset + filled as u64, &mut buf[filled..])?;
+        if read == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "failed to fill whole buffer",
+            ));
+        }
+        filled += read;
+    }
+    Ok(())
+}
+
+/// Reads up to `buf.len()` bytes at `offset` without moving the file pointer.
+pub(crate) fn read_some_at(file: &File, offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+    if buf.is_empty() {
+        return Ok(0);
+    }
+    platform_read_at(file, buf, offset)
+}
+
+#[cfg(unix)]
+fn platform_read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+    use std::os::unix::fs::FileExt;
+    file.read_at(buf, offset)
+}
+
+#[cfg(windows)]
+fn platform_read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+    use std::os::windows::fs::FileExt;
+    file.seek_read(buf, offset)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn platform_read_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+    let mut clone = file.try_clone()?;
+    clone.seek(SeekFrom::Start(offset))?;
+    clone.read(buf)
 }
 
 struct Gzip {
@@ -192,7 +276,7 @@ struct Gzip {
     mtime: Option<SystemTime>,
 }
 
-type IndexOutcome = (Vec<u64>, usize, bool, u64);
+type IndexOutcome = (Vec<Checkpoint>, usize, bool, u64);
 type IndexMessage = Result<IndexOutcome, String>;
 
 struct Loading {
@@ -426,6 +510,7 @@ impl LogFile {
                 indexed_len: plain.indexed_len,
                 unterminated_last: plain.unterminated_last,
                 fingerprint: plain.fingerprint.clone(),
+                modified: plain.modified,
                 cache: BlockCache::default(),
             }),
             Content::Gzip(gzip) => Content::Gzip(Gzip {
@@ -513,27 +598,41 @@ impl LogFile {
 
     /// Returns decoded line `index` (0-based, terminator stripped), or `None` when out of range.
     pub fn line(&mut self, index: usize) -> Option<String> {
+        self.line_with_cap(index, None)
+    }
+
+    /// Like [`Self::line`], but long lines are capped at
+    /// [`DISPLAY_LINE_MAX_BYTES`] (with a trailing ellipsis) so painting a log
+    /// with a huge single line does not read or allocate the complete line.
+    pub fn display_line(&mut self, index: usize) -> Option<String> {
+        self.line_with_cap(index, Some(DISPLAY_LINE_MAX_BYTES))
+    }
+
+    fn line_with_cap(&mut self, index: usize, cap: Option<usize>) -> Option<String> {
         if index >= self.line_count() {
             return None;
         }
         let absolute = self.display_base.saturating_add(index);
         match &mut self.content {
-            Content::Gzip(gzip) => gzip.lines.get(absolute).cloned(),
-            Content::Loading(loading) => loading.tail_lines.get(absolute).cloned(),
+            Content::Gzip(gzip) => gzip.lines.get(absolute).map(|line| clip_line(line, cap)),
+            Content::Loading(loading) => loading
+                .tail_lines
+                .get(absolute)
+                .map(|line| clip_line(line, cap)),
             Content::Waiting => None,
             Content::Plain(plain) => {
                 if absolute >= plain.line_count {
                     return None;
                 }
                 let kind = self.encoding;
-                let block = absolute / CHECKPOINT_INTERVAL;
-                let file = self.file.as_mut()?;
-                if let Err(err) = plain.ensure_block(file, kind, block) {
-                    self.error = Some(err);
-                    return None;
+                let file = self.file.as_ref()?;
+                match plain.read_lines_range(file, kind, absolute, absolute + 1, cap) {
+                    Ok(mut lines) => lines.pop(),
+                    Err(err) => {
+                        self.error = Some(err);
+                        None
+                    }
                 }
-                let base = block * CHECKPOINT_INTERVAL;
-                plain.cache.get(block)?.get(absolute - base).cloned()
             }
         }
     }
@@ -541,6 +640,18 @@ impl LogFile {
     /// Returns up to `count` consecutive lines starting at `start`. Lines past the end
     /// are omitted. Uses the block cache; cheap for windows inside the same block.
     pub fn lines(&mut self, start: usize, count: usize) -> Vec<String> {
+        self.lines_with_cap(start, count, None)
+    }
+
+    /// Like [`Self::lines`], but each returned line is capped at
+    /// [`DISPLAY_LINE_MAX_BYTES`] original bytes (with a trailing ellipsis when
+    /// truncated). Intended for painting rows; search, filtering and copy use
+    /// [`Self::lines`] for complete line text.
+    pub fn display_lines(&mut self, start: usize, count: usize) -> Vec<String> {
+        self.lines_with_cap(start, count, Some(DISPLAY_LINE_MAX_BYTES))
+    }
+
+    fn lines_with_cap(&mut self, start: usize, count: usize, cap: Option<usize>) -> Vec<String> {
         if count == 0 {
             return Vec::new();
         }
@@ -551,59 +662,50 @@ impl LogFile {
         let end_visible = start.saturating_add(count).min(visible);
         let absolute_start = self.display_base.saturating_add(start);
         let absolute_end = self.display_base.saturating_add(end_visible);
-        let absolute_count = absolute_end - absolute_start;
         match &mut self.content {
             Content::Gzip(gzip) => {
                 if absolute_start >= gzip.lines.len() {
                     return Vec::new();
                 }
-                let end = absolute_start
-                    .saturating_add(absolute_count)
-                    .min(gzip.lines.len());
-                gzip.lines[absolute_start..end].to_vec()
+                let end = absolute_end.min(gzip.lines.len());
+                match cap {
+                    Some(cap) => gzip.lines[absolute_start..end]
+                        .iter()
+                        .map(|line| clip_line(line, Some(cap)))
+                        .collect(),
+                    None => gzip.lines[absolute_start..end].to_vec(),
+                }
             }
             Content::Loading(loading) => {
                 if absolute_start >= loading.tail_lines.len() {
                     return Vec::new();
                 }
-                let end = absolute_start
-                    .saturating_add(absolute_count)
-                    .min(loading.tail_lines.len());
-                loading.tail_lines[absolute_start..end].to_vec()
+                let end = absolute_end.min(loading.tail_lines.len());
+                match cap {
+                    Some(cap) => loading.tail_lines[absolute_start..end]
+                        .iter()
+                        .map(|line| clip_line(line, Some(cap)))
+                        .collect(),
+                    None => loading.tail_lines[absolute_start..end].to_vec(),
+                }
             }
             Content::Waiting => Vec::new(),
             Content::Plain(plain) => {
                 if absolute_start >= plain.line_count {
                     return Vec::new();
                 }
-                let Some(file) = self.file.as_mut() else {
+                let Some(file) = self.file.as_ref() else {
                     return Vec::new();
                 };
-                let end = absolute_start
-                    .saturating_add(absolute_count)
-                    .min(plain.line_count);
-                let mut result = Vec::with_capacity(end - absolute_start);
-                let mut index = absolute_start;
+                let end = absolute_end.min(plain.line_count);
                 let kind = self.encoding;
-                while index < end {
-                    let block = index / CHECKPOINT_INTERVAL;
-                    let base = block * CHECKPOINT_INTERVAL;
-                    if let Err(err) = plain.ensure_block(file, kind, block) {
+                match plain.read_lines_range(file, kind, absolute_start, end, cap) {
+                    Ok(lines) => lines,
+                    Err(err) => {
                         self.error = Some(err);
-                        break;
+                        Vec::new()
                     }
-                    let Some(block_lines) = plain.cache.get(block) else {
-                        break;
-                    };
-                    let local = index - base;
-                    if local >= block_lines.len() {
-                        break;
-                    }
-                    let take = (end - index).min(block_lines.len() - local);
-                    result.extend(block_lines[local..local + take].iter().cloned());
-                    index += take;
                 }
-                result
             }
         }
     }
@@ -700,7 +802,7 @@ impl LogFile {
 
         // The file was previously missing or a reload failed: recover by reloading.
         if self.error.is_some() {
-            return self.try_reload_sync_and_report();
+            return self.try_reload_and_report();
         }
 
         let path_handle = match Handle::from_path(&self.path) {
@@ -714,21 +816,26 @@ impl LogFile {
             return false;
         };
         if path_handle != *current_identity {
-            return self.try_reload_sync_and_report();
+            return self.try_reload_and_report();
         }
 
         let len = metadata.len();
+        let modified = metadata.modified().ok();
         let kind = self.encoding;
-        let Some(file) = self.file.as_mut() else {
+        let Some(file) = self.file.as_ref() else {
             return false;
         };
-        let action = match &mut self.content {
+        let action = match &self.content {
             Content::Plain(plain) => {
                 if len < plain.indexed_len
                     || (len > plain.indexed_len
                         && encoding::is_utf16(kind)
                         && !plain.indexed_len.is_multiple_of(2))
                 {
+                    PollAction::Reload
+                } else if len == plain.indexed_len && modified != plain.modified {
+                    // Same-size rewrite: the modification timestamp changed, so
+                    // even a rewrite outside the sampled regions is reloaded.
                     PollAction::Reload
                 } else {
                     let rewritten = match plain.fingerprint.matches(file, plain.indexed_len) {
@@ -745,8 +852,7 @@ impl LogFile {
                 }
             }
             Content::Gzip(gzip) => {
-                let mtime = metadata.modified().ok();
-                if len != gzip.disk_len || mtime != gzip.mtime {
+                if len != gzip.disk_len || modified != gzip.mtime {
                     PollAction::Reload
                 } else {
                     PollAction::None
@@ -757,10 +863,10 @@ impl LogFile {
 
         match action {
             PollAction::None => false,
-            PollAction::Reload => self.try_reload_sync_and_report(),
+            PollAction::Reload => self.try_reload_and_report(),
             PollAction::Extend(new_len) => {
                 let result = match &mut self.content {
-                    Content::Plain(plain) => plain.extend(file, kind, new_len),
+                    Content::Plain(plain) => plain.extend(file, kind, new_len, modified),
                     Content::Gzip(_) | Content::Loading(_) | Content::Waiting => Ok(()),
                 };
                 match result {
@@ -853,6 +959,7 @@ impl LogFile {
             }
         }
 
+        let modified = metadata.modified().ok();
         let result = match &mut self.content {
             Content::Loading(loading) if !loading.failed => match loading.receiver.try_recv() {
                 Ok(result) => Some(result),
@@ -868,7 +975,7 @@ impl LogFile {
             match result {
                 Ok((checkpoints, line_count, unterminated_last, bytes_covered)) => {
                     let kind = self.encoding;
-                    let Some(file) = self.file.as_mut() else {
+                    let Some(file) = self.file.as_ref() else {
                         return false;
                     };
                     let mut plain = Plain {
@@ -876,14 +983,16 @@ impl LogFile {
                         line_count,
                         indexed_len: bytes_covered,
                         unterminated_last,
-                        fingerprint: TailFingerprint::read(file, bytes_covered).unwrap_or_default(),
+                        fingerprint: ContentFingerprint::read(file, bytes_covered)
+                            .unwrap_or_default(),
+                        modified: (len == bytes_covered).then_some(modified).flatten(),
                         cache: BlockCache::default(),
                     };
                     if len > bytes_covered {
                         if encoding::is_utf16(kind) && !bytes_covered.is_multiple_of(2) {
                             return self.start_lazy_reload_and_report();
                         }
-                        if let Err(err) = plain.extend(file, kind, len) {
+                        if let Err(err) = plain.extend(file, kind, len, modified) {
                             if self.clear_pending {
                                 self.display_base = plain.line_count;
                                 self.clear_pending = false;
@@ -952,16 +1061,13 @@ impl LogFile {
         self.reloads = self.reloads.wrapping_add(1);
     }
 
-    fn reload_sync_inner(&mut self) -> Result<(), String> {
-        let loaded = load_path(&self.path, self.forced_encoding)?;
-        self.apply_loaded(loaded);
-        Ok(())
-    }
-
-    fn try_reload_sync_and_report(&mut self) -> bool {
+    fn try_reload_and_report(&mut self) -> bool {
         let previous_error = self.error.clone();
-        match self.reload_sync_inner() {
-            Ok(()) => true,
+        match load_path_lazy(&self.path, self.forced_encoding) {
+            Ok(loaded) => {
+                self.apply_loaded(loaded);
+                true
+            }
             Err(err) => {
                 self.error = Some(err);
                 previous_error != self.error
@@ -985,49 +1091,130 @@ impl LogFile {
 }
 
 impl Plain {
-    fn ensure_block(
-        &mut self,
-        file: &mut File,
-        kind: EncodingKind,
-        block: usize,
-    ) -> Result<(), String> {
-        if self.cache.get(block).is_some() {
-            return Ok(());
+    /// Finds the checkpoint interval containing `line`.
+    /// Returns `(index, start_checkpoint, end_offset, end_line)`.
+    fn block_for(&self, line: usize) -> Option<(usize, Checkpoint, u64, usize)> {
+        if line >= self.line_count || self.checkpoints.is_empty() {
+            return None;
         }
-        let lines = self.read_block(file, kind, block)?;
-        self.cache.insert(block, lines);
-        Ok(())
+        let index = self
+            .checkpoints
+            .partition_point(|checkpoint| checkpoint.line <= line)
+            .checked_sub(1)?;
+        let start = self.checkpoints[index];
+        let (end_offset, end_line) = self
+            .checkpoints
+            .get(index + 1)
+            .map_or((self.indexed_len, self.line_count), |next| {
+                (next.offset, next.line)
+            });
+        Some((index, start, end_offset, end_line))
     }
 
     fn read_block(
-        &mut self,
-        file: &mut File,
+        &self,
+        file: &File,
         kind: EncodingKind,
         block: usize,
+        start: Checkpoint,
+        end_offset: u64,
     ) -> Result<Vec<String>, String> {
-        let start = *self
-            .checkpoints
-            .get(block)
-            .ok_or_else(|| format!("missing checkpoint for block {block}"))?;
-        let end = self
-            .checkpoints
-            .get(block + 1)
-            .copied()
-            .unwrap_or(self.indexed_len);
-        if end < start {
-            return Err(format!("invalid block range {start}..{end}"));
+        if end_offset < start.offset {
+            return Err(format!(
+                "invalid block range {}..{end_offset}",
+                start.offset
+            ));
         }
-        let len =
-            usize::try_from(end - start).map_err(|_| "block too large to decode".to_owned())?;
+        let span = end_offset - start.offset;
+        if span > MAX_CACHEABLE_BLOCK_BYTES {
+            return Err(format!("block {block} is too large to cache"));
+        }
+        let len = usize::try_from(span).map_err(|_| "block too large to decode".to_owned())?;
         let mut buffer = vec![0u8; len];
-        file.seek(SeekFrom::Start(start))
-            .map_err(|err| format!("seek failed: {err}"))?;
-        file.read_exact(&mut buffer)
+        read_exact_at(file, start.offset, &mut buffer)
             .map_err(|err| format!("read failed: {err}"))?;
         Ok(encoding::decode_lines(&buffer, kind))
     }
 
-    fn extend(&mut self, file: &mut File, kind: EncodingKind, new_len: u64) -> Result<(), String> {
+    /// Reads file lines `[start, end)` (absolute 0-based), capping each line to
+    /// `cap` original bytes when given. Normal blocks are decoded once into the
+    /// block cache; oversized blocks (a very long record) are streamed in
+    /// bounded chunks without allocating the whole block.
+    fn read_lines_range(
+        &mut self,
+        file: &File,
+        kind: EncodingKind,
+        start: usize,
+        end: usize,
+        cap: Option<usize>,
+    ) -> Result<Vec<String>, String> {
+        let mut result = Vec::with_capacity(end.saturating_sub(start));
+        let mut index = start;
+        while index < end {
+            let Some((block, checkpoint, end_offset, end_line)) = self.block_for(index) else {
+                break;
+            };
+            let span = end_offset.saturating_sub(checkpoint.offset);
+            if span <= MAX_CACHEABLE_BLOCK_BYTES {
+                if self.cache.get(block).is_none() {
+                    let lines = self.read_block(file, kind, block, checkpoint, end_offset)?;
+                    self.cache.insert(block, lines);
+                }
+                let Some(block_lines) = self.cache.get(block) else {
+                    break;
+                };
+                let local = index.saturating_sub(checkpoint.line);
+                if local >= block_lines.len() {
+                    break;
+                }
+                let take = (end - index).min(block_lines.len() - local);
+                match cap {
+                    Some(cap) => result.extend(
+                        block_lines[local..local + take]
+                            .iter()
+                            .map(|line| clip_line(line, Some(cap))),
+                    ),
+                    None => result.extend(block_lines[local..local + take].iter().cloned()),
+                }
+                index += take;
+            } else {
+                let local_start = index.saturating_sub(checkpoint.line);
+                let local_end = end.min(end_line).saturating_sub(checkpoint.line);
+                let take = local_end.saturating_sub(local_start);
+                if take == 0 {
+                    break;
+                }
+                let lines = encoding::decode_range_streaming(
+                    file,
+                    kind,
+                    checkpoint.offset,
+                    end_offset,
+                    local_start,
+                    take,
+                    cap,
+                )
+                .map_err(|err| format!("read failed: {err}"))?;
+                let got = lines.len();
+                result.extend(lines);
+                if got == 0 {
+                    break;
+                }
+                index += got;
+                if got < take {
+                    break;
+                }
+            }
+        }
+        Ok(result)
+    }
+
+    fn extend(
+        &mut self,
+        file: &File,
+        kind: EncodingKind,
+        new_len: u64,
+        modified: Option<SystemTime>,
+    ) -> Result<(), String> {
         let old_len = self.indexed_len;
         if new_len <= old_len {
             return Ok(());
@@ -1039,29 +1226,33 @@ impl Plain {
         let mut count = self.line_count;
         let mut skip_first_newline = old_unterminated;
         let mut last_newline = None;
+        let mut checkpoints = std::mem::take(&mut self.checkpoints);
 
         if !old_unterminated && count.is_multiple_of(CHECKPOINT_INTERVAL) {
-            push_checkpoint(&mut self.checkpoints, old_len);
+            push_checkpoint(&mut checkpoints, count, old_len);
         }
 
         let scan = encoding::for_each_newline(file, kind, old_len, new_len, |newline| {
             last_newline = Some(newline);
             let next_start = newline + width;
-            if skip_first_newline {
+            let next_line = if skip_first_newline {
                 skip_first_newline = false;
-                if count.is_multiple_of(CHECKPOINT_INTERVAL) {
-                    push_checkpoint(&mut self.checkpoints, next_start);
-                }
+                count
             } else {
                 count += 1;
-                if count.is_multiple_of(CHECKPOINT_INTERVAL) {
-                    push_checkpoint(&mut self.checkpoints, next_start);
-                }
+                count
+            };
+            let last_offset = checkpoints.last().map_or(old_len, |cp| cp.offset);
+            if next_line.is_multiple_of(CHECKPOINT_INTERVAL)
+                || next_start.saturating_sub(last_offset) >= MAX_CHECKPOINT_BYTES
+            {
+                push_checkpoint(&mut checkpoints, next_line, next_start);
             }
         });
 
         if let Err(err) = scan {
-            self.checkpoints.truncate(original_checkpoints);
+            checkpoints.truncate(original_checkpoints);
+            self.checkpoints = checkpoints;
             return Err(format!("read failed: {err}"));
         }
 
@@ -1072,39 +1263,76 @@ impl Plain {
             count += 1;
         }
 
-        let fingerprint = match TailFingerprint::read(file, new_len) {
+        let fingerprint = match ContentFingerprint::read(file, new_len) {
             Ok(fingerprint) => fingerprint,
             Err(err) => {
-                self.checkpoints.truncate(original_checkpoints);
+                checkpoints.truncate(original_checkpoints);
+                self.checkpoints = checkpoints;
                 return Err(format!("read failed: {err}"));
             }
         };
 
+        self.checkpoints = checkpoints;
         self.line_count = count;
         self.indexed_len = new_len;
         self.unterminated_last = count > 0 && !ends_with_newline;
         self.fingerprint = fingerprint;
+        self.modified = modified;
         self.cache.clear();
         Ok(())
     }
 }
 
-fn push_checkpoint(checkpoints: &mut Vec<u64>, offset: u64) {
-    if checkpoints.last().copied() != Some(offset) {
-        checkpoints.push(offset);
+fn push_checkpoint(checkpoints: &mut Vec<Checkpoint>, line: usize, offset: u64) {
+    if checkpoints.last().is_some_and(|last| last.offset == offset) {
+        return;
     }
+    checkpoints.push(Checkpoint { line, offset });
+}
+
+/// Caps a line for display at `cap` original bytes on a character boundary,
+/// appending an ellipsis when truncated.
+fn clip_line(line: &str, cap: Option<usize>) -> String {
+    let Some(cap) = cap else {
+        return line.to_owned();
+    };
+    if line.len() <= cap {
+        return line.to_owned();
+    }
+    let mut end = cap.min(line.len());
+    while end > 0 && !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end + '…'.len_utf8());
+    out.push_str(&line[..end]);
+    out.push('…');
+    out
+}
+
+fn read_all_from(file: &File, mut offset: u64) -> io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let read = read_some_at(file, offset, &mut buf)?;
+        if read == 0 {
+            break;
+        }
+        out.extend_from_slice(&buf[..read]);
+        offset += read as u64;
+    }
+    Ok(out)
 }
 
 fn load_path(path: &Path, forced_encoding: Option<EncodingKind>) -> Result<Loaded, String> {
-    let mut file =
-        File::open(path).map_err(|err| format!("open {} failed: {err}", path.display()))?;
+    let file = File::open(path).map_err(|err| format!("open {} failed: {err}", path.display()))?;
     let metadata = file
         .metadata()
         .map_err(|err| format!("stat {} failed: {err}", path.display()))?;
     let disk_len = metadata.len();
+    let modified = metadata.modified().ok();
 
     let sample =
-        read_sample(&mut file).map_err(|err| format!("read {} failed: {err}", path.display()))?;
+        read_sample(&file).map_err(|err| format!("read {} failed: {err}", path.display()))?;
     let is_gzip =
         has_gz_extension(path) || (sample.len() >= 2 && sample[0] == 0x1F && sample[1] == 0x8B);
 
@@ -1115,10 +1343,7 @@ fn load_path(path: &Path, forced_encoding: Option<EncodingKind>) -> Result<Loade
     .map_err(|err| format!("identity {} failed: {err}", path.display()))?;
 
     if is_gzip {
-        file.seek(SeekFrom::Start(0))
-            .map_err(|err| format!("seek {} failed: {err}", path.display()))?;
-        let mut compressed = Vec::new();
-        file.read_to_end(&mut compressed)
+        let compressed = read_all_from(&file, 0)
             .map_err(|err| format!("read {} failed: {err}", path.display()))?;
         let mut decoder = GzDecoder::new(&compressed[..]);
         let mut decompressed = Vec::new();
@@ -1130,7 +1355,6 @@ fn load_path(path: &Path, forced_encoding: Option<EncodingKind>) -> Result<Loade
         let kind = forced_encoding.unwrap_or_else(|| encoding::detect(&decompressed[..sample_len]));
         let bom = encoding::bom_len_in(&decompressed, kind);
         let lines = encoding::decode_lines_from_start(&decompressed, kind, bom);
-        let mtime = metadata.modified().ok();
         return Ok(Loaded {
             encoding: kind,
             file,
@@ -1138,17 +1362,16 @@ fn load_path(path: &Path, forced_encoding: Option<EncodingKind>) -> Result<Loade
             content: Content::Gzip(Gzip {
                 lines,
                 disk_len,
-                mtime,
+                mtime: modified,
             }),
         });
     }
 
     let kind = forced_encoding.unwrap_or_else(|| encoding::detect(&sample));
     let bom_len = (encoding::bom_len_in(&sample, kind) as u64).min(disk_len);
-    let (checkpoints, line_count, unterminated_last) =
-        build_index(&mut file, kind, bom_len, disk_len)
-            .map_err(|err| format!("index {} failed: {err}", path.display()))?;
-    let fingerprint = TailFingerprint::read(&mut file, disk_len)
+    let (checkpoints, line_count, unterminated_last) = build_index(&file, kind, bom_len, disk_len)
+        .map_err(|err| format!("index {} failed: {err}", path.display()))?;
+    let fingerprint = ContentFingerprint::read(&file, disk_len)
         .map_err(|err| format!("read {} failed: {err}", path.display()))?;
 
     Ok(Loaded {
@@ -1161,21 +1384,21 @@ fn load_path(path: &Path, forced_encoding: Option<EncodingKind>) -> Result<Loade
             indexed_len: disk_len,
             unterminated_last,
             fingerprint,
+            modified,
             cache: BlockCache::default(),
         }),
     })
 }
 
 fn load_path_lazy(path: &Path, forced_encoding: Option<EncodingKind>) -> Result<Loaded, String> {
-    let mut file =
-        File::open(path).map_err(|err| format!("open {} failed: {err}", path.display()))?;
+    let file = File::open(path).map_err(|err| format!("open {} failed: {err}", path.display()))?;
     let metadata = file
         .metadata()
         .map_err(|err| format!("stat {} failed: {err}", path.display()))?;
     let disk_len = metadata.len();
 
     let sample =
-        read_sample(&mut file).map_err(|err| format!("read {} failed: {err}", path.display()))?;
+        read_sample(&file).map_err(|err| format!("read {} failed: {err}", path.display()))?;
     let is_gzip =
         has_gz_extension(path) || (sample.len() >= 2 && sample[0] == 0x1F && sample[1] == 0x8B);
     if is_gzip {
@@ -1190,7 +1413,7 @@ fn load_path_lazy(path: &Path, forced_encoding: Option<EncodingKind>) -> Result<
     )
     .map_err(|err| format!("identity {} failed: {err}", path.display()))?;
 
-    let tail_lines = read_tail_preview(&mut file, kind, disk_len)
+    let tail_lines = read_tail_preview(&file, kind, disk_len)
         .map_err(|err| format!("read {} failed: {err}", path.display()))?;
 
     let progress = Arc::new(AtomicU64::new(bom_len));
@@ -1202,10 +1425,10 @@ fn load_path_lazy(path: &Path, forced_encoding: Option<EncodingKind>) -> Result<
         .name("quacktail-index".to_owned())
         .spawn(move || {
             let result: IndexMessage = (|| -> Result<IndexOutcome, String> {
-                let mut index_file = File::open(&thread_path)
+                let index_file = File::open(&thread_path)
                     .map_err(|err| format!("open {} failed: {err}", thread_path.display()))?;
                 let (checkpoints, line_count, unterminated_last) =
-                    build_index_observed(&mut index_file, kind, bom_len, target_len, |offset| {
+                    build_index_observed(&index_file, kind, bom_len, target_len, |offset| {
                         thread_progress.store(offset, Ordering::Relaxed);
                     })
                     .map_err(|err| format!("index {} failed: {err}", thread_path.display()))?;
@@ -1235,7 +1458,7 @@ fn load_path_lazy(path: &Path, forced_encoding: Option<EncodingKind>) -> Result<
 }
 
 fn read_tail_preview(
-    file: &mut File,
+    file: &File,
     kind: EncodingKind,
     file_len: u64,
 ) -> std::io::Result<Vec<String>> {
@@ -1257,8 +1480,7 @@ fn read_tail_preview(
         std::io::Error::new(std::io::ErrorKind::InvalidData, "tail preview too large")
     })?;
     let mut buffer = vec![0u8; len];
-    file.seek(SeekFrom::Start(start))?;
-    file.read_exact(&mut buffer)?;
+    read_exact_at(file, start, &mut buffer)?;
 
     let mut lines = encoding::decode_lines(&buffer, kind);
     if start > bom && !lines.is_empty() {
@@ -1273,12 +1495,11 @@ fn read_tail_preview(
 
 /// Reads the first few bytes to determine the BOM length actually present for
 /// `kind` (a forced encoding must not skip bytes that are not its BOM).
-fn read_bom_len(file: &mut File, kind: EncodingKind) -> std::io::Result<usize> {
+fn read_bom_len(file: &File, kind: EncodingKind) -> std::io::Result<usize> {
     let mut sample = [0u8; 3];
-    file.seek(SeekFrom::Start(0))?;
     let mut filled = 0;
     while filled < sample.len() {
-        let read = file.read(&mut sample[filled..])?;
+        let read = read_some_at(file, filled as u64, &mut sample[filled..])?;
         if read == 0 {
             break;
         }
@@ -1287,12 +1508,11 @@ fn read_bom_len(file: &mut File, kind: EncodingKind) -> std::io::Result<usize> {
     Ok(encoding::bom_len_in(&sample[..filled], kind))
 }
 
-fn read_sample(file: &mut File) -> std::io::Result<Vec<u8>> {
-    file.seek(SeekFrom::Start(0))?;
+fn read_sample(file: &File) -> std::io::Result<Vec<u8>> {
     let mut sample = vec![0u8; encoding::SAMPLE_BYTES];
     let mut filled = 0;
     while filled < sample.len() {
-        let read = file.read(&mut sample[filled..])?;
+        let read = read_some_at(file, filled as u64, &mut sample[filled..])?;
         if read == 0 {
             break;
         }
@@ -1303,25 +1523,28 @@ fn read_sample(file: &mut File) -> std::io::Result<Vec<u8>> {
 }
 
 fn build_index(
-    file: &mut File,
+    file: &File,
     kind: EncodingKind,
     start: u64,
     len: u64,
-) -> std::io::Result<(Vec<u64>, usize, bool)> {
+) -> std::io::Result<(Vec<Checkpoint>, usize, bool)> {
     build_index_observed(file, kind, start, len, |_| {})
 }
 
 fn build_index_observed<F>(
-    file: &mut File,
+    file: &File,
     kind: EncodingKind,
     start: u64,
     len: u64,
     on_progress: F,
-) -> std::io::Result<(Vec<u64>, usize, bool)>
+) -> std::io::Result<(Vec<Checkpoint>, usize, bool)>
 where
     F: FnMut(u64),
 {
-    let mut checkpoints = vec![start];
+    let mut checkpoints = vec![Checkpoint {
+        line: 0,
+        offset: start,
+    }];
     let mut line_count = 0usize;
     let mut last_newline = None;
     let width = encoding::newline_width(kind);
@@ -1335,8 +1558,12 @@ where
             |newline| {
                 last_newline = Some(newline);
                 line_count += 1;
-                if line_count.is_multiple_of(CHECKPOINT_INTERVAL) {
-                    push_checkpoint(&mut checkpoints, newline + width);
+                let next_start = newline + width;
+                let last_offset = checkpoints.last().map_or(start, |cp| cp.offset);
+                if line_count.is_multiple_of(CHECKPOINT_INTERVAL)
+                    || next_start.saturating_sub(last_offset) >= MAX_CHECKPOINT_BYTES
+                {
+                    push_checkpoint(&mut checkpoints, line_count, next_start);
                 }
             },
             on_progress,
@@ -1583,6 +1810,7 @@ mod tests {
 
         fs::write(&path, b"new\n").unwrap();
         assert!(log.poll());
+        wait_until_indexed(&mut log);
         assert_eq!(log.line_count(), 1);
         assert_eq!(log.status().size_bytes, 4);
         assert_eq!(log.line(0).as_deref(), Some("new"));
@@ -1602,6 +1830,7 @@ mod tests {
 
         fs::write(&path, b"new-one\nnew-two\n").unwrap();
         assert!(log.poll());
+        wait_until_indexed(&mut log);
         assert_eq!(log.reload_generation(), 1);
         assert_eq!(log.line_count(), 2);
         assert_eq!(log.lines(0, 5), vec!["new-one", "new-two"]);
@@ -1619,6 +1848,7 @@ mod tests {
 
         fs::write(&path, b"new-one\nnew-two\nnew-three\n").unwrap();
         assert!(log.poll());
+        wait_until_indexed(&mut log);
         assert_eq!(log.reload_generation(), 1);
         assert_eq!(log.line_count(), 3);
         assert_eq!(log.lines(0, 5), vec!["new-one", "new-two", "new-three"]);
@@ -1639,6 +1869,7 @@ mod tests {
         fs::write(&path, b"new-one\nnew-two\nnew-three\n").unwrap();
 
         assert!(log.poll());
+        wait_until_indexed(&mut log);
         assert_eq!(log.line_count(), 3);
         assert_eq!(log.lines(0, 5), vec!["new-one", "new-two", "new-three"]);
         assert!(!log.poll());
@@ -1720,6 +1951,7 @@ mod tests {
         // In-place rewrite of the current file still reloads through the monitor.
         fs::write(&current, b"rewritten\n").unwrap();
         assert!(log.poll());
+        wait_until_indexed(&mut log);
         assert_eq!(log.lines(0, 5), vec!["rewritten"]);
     }
 
@@ -1741,6 +1973,7 @@ mod tests {
 
         fs::write(&path, b"recovered\nsecond\n").unwrap();
         assert!(log.poll());
+        wait_until_indexed(&mut log);
         assert_eq!(log.status().error, None);
         assert_eq!(log.line_count(), 2);
         assert_eq!(log.line(1).as_deref(), Some("second"));
@@ -2271,5 +2504,209 @@ mod tests {
         assert_eq!(log.line_count(), total);
         assert_eq!(log.line(3499).as_deref(), Some(expected[3499].as_str()));
         assert_eq!(log.index_progress(), 1.0);
+    }
+
+    #[test]
+    fn concurrent_cloned_readers_return_correct_lines() {
+        fn expected(index: usize) -> String {
+            format!("line-{index:05}-{}", "z".repeat(40))
+        }
+        let dir = TempDir::new("concurrent");
+        let path = dir.file("many.log");
+        let total = CHECKPOINT_INTERVAL * 6 + 17;
+        let mut content = String::new();
+        for i in 0..total {
+            content.push_str(&expected(i));
+            content.push('\n');
+        }
+        fs::write(&path, &content).unwrap();
+
+        let mut log = LogFile::open(&path).unwrap();
+        let mut reader = log.clone_for_search().unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                for round in 0..40usize {
+                    for block in (0..6).rev() {
+                        let start =
+                            block * CHECKPOINT_INTERVAL + (round + block) % CHECKPOINT_INTERVAL;
+                        let count = CHECKPOINT_INTERVAL.min(total - start);
+                        let lines = reader.lines(start, count);
+                        assert_eq!(lines.len(), count);
+                        assert_eq!(lines[0], expected(start));
+                        assert_eq!(lines[count - 1], expected(start + count - 1));
+                    }
+                    assert!(!reader.poll(), "unchanged file poll must be quiet");
+                }
+            });
+            for round in 0..40usize {
+                for block in 0..6 {
+                    let start =
+                        block * CHECKPOINT_INTERVAL + (round * 7 + block) % CHECKPOINT_INTERVAL;
+                    let count = CHECKPOINT_INTERVAL.min(total - start);
+                    let lines = log.lines(start, count);
+                    assert_eq!(lines.len(), count);
+                    assert_eq!(lines[0], expected(start));
+                    assert_eq!(lines[count - 1], expected(start + count - 1));
+                }
+                assert!(!log.poll());
+            }
+        });
+    }
+
+    #[test]
+    fn rotation_to_large_file_reloads_lazily() {
+        let dir = TempDir::new("rotate-lazy");
+        let path = dir.file("rotate.log");
+        fs::write(&path, b"old\n").unwrap();
+        let mut log = LogFile::open(&path).unwrap();
+
+        let moved = dir.file("rotate.log.1");
+        fs::rename(&path, &moved).unwrap();
+        let total = 100_000usize;
+        let mut content = String::new();
+        for i in 0..total {
+            content.push_str(&format!("new-{i:05}-{}\n", "q".repeat(80)));
+        }
+        fs::write(&path, content).unwrap();
+
+        assert!(log.poll());
+        assert!(
+            log.is_indexing(),
+            "rotation must start a lazy background index instead of reindexing in poll"
+        );
+        assert_eq!(log.line_count(), TAIL_PREVIEW_LINES);
+        assert_eq!(
+            log.display_line(TAIL_PREVIEW_LINES - 1).as_deref(),
+            Some(format!("new-{:05}-{}", total - 1, "q".repeat(80)).as_str())
+        );
+        wait_until_indexed(&mut log);
+        assert_eq!(log.line_count(), total);
+        assert_eq!(
+            log.line(0).as_deref(),
+            Some(format!("new-00000-{}", "q".repeat(80)).as_str())
+        );
+        assert_eq!(
+            log.line(total - 1).as_deref(),
+            Some(format!("new-{:05}-{}", total - 1, "q".repeat(80)).as_str())
+        );
+    }
+
+    #[test]
+    fn same_size_prefix_rewrite_with_unchanged_tail_reloads() {
+        let dir = TempDir::new("rewrite-prefix");
+        let path = dir.file("prefix.log");
+        let mut old = b"first\nsecond\n".to_vec();
+        old.extend_from_slice(&[b'x'; 200]);
+        fs::write(&path, &old).unwrap();
+
+        let mut log = LogFile::open(&path).unwrap();
+        assert_eq!(log.line_count(), 3);
+        let mtime = fs::metadata(&path).unwrap().modified().unwrap();
+
+        // Replace the first newline with a non-newline of the same length while
+        // keeping the entire suffix (including the old 64-byte tail) identical.
+        let mut new = b"firstXsecond\n".to_vec();
+        new.extend_from_slice(&[b'x'; 200]);
+        assert_eq!(new.len(), old.len());
+        fs::write(&path, &new).unwrap();
+        let file = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_modified(mtime).unwrap();
+
+        assert!(log.poll());
+        wait_until_indexed(&mut log);
+        assert_eq!(log.line_count(), 2);
+        assert_eq!(log.line(0).as_deref(), Some("firstXsecond"));
+        assert_eq!(log.line(1).as_deref(), Some("x".repeat(200).as_str()));
+    }
+
+    #[test]
+    fn larger_rewrite_with_unchanged_tail_reloads_instead_of_extending() {
+        let dir = TempDir::new("rewrite-prefix-larger");
+        let path = dir.file("prefix-larger.log");
+        let mut old = b"old-line\n".to_vec();
+        old.extend_from_slice(&[b'x'; 200]);
+        old.push(b'\n');
+        fs::write(&path, &old).unwrap();
+
+        let mut log = LogFile::open(&path).unwrap();
+        assert_eq!(log.line_count(), 2);
+
+        // Same length prefix changed and an appended tail, while the last 64
+        // bytes of the old range stay identical.
+        let mut new = b"new-line\n".to_vec();
+        new.extend_from_slice(&[b'x'; 200]);
+        new.extend_from_slice(b"\nextra\n");
+        fs::write(&path, &new).unwrap();
+
+        assert!(log.poll());
+        wait_until_indexed(&mut log);
+        assert_eq!(log.line_count(), 3);
+        assert_eq!(log.line(0).as_deref(), Some("new-line"));
+        assert_eq!(log.line(1).as_deref(), Some("x".repeat(200).as_str()));
+        assert_eq!(log.line(2).as_deref(), Some("extra"));
+    }
+
+    #[test]
+    fn display_lines_caps_large_line_and_streams_oversized_blocks() {
+        let dir = TempDir::new("display-cap");
+        let path = dir.file("one-line.log");
+        let long_len = (2 * MAX_CHECKPOINT_BYTES + 4096) as usize;
+        let mut content = vec![b'a'; long_len];
+        content.push(b'\n');
+        content.extend_from_slice(b"second\r\nthird");
+        fs::write(&path, content).unwrap();
+
+        let mut log = LogFile::open(&path).unwrap();
+        assert_eq!(log.line_count(), 3);
+        if let Content::Plain(plain) = &log.content {
+            assert!(
+                plain.checkpoints.len() >= 2,
+                "giant line must add a checkpoint"
+            );
+            assert!(
+                plain.checkpoints[1].offset > MAX_CACHEABLE_BLOCK_BYTES,
+                "test must exercise the streaming oversized-block path"
+            );
+        }
+
+        let displayed = log.display_line(0).unwrap();
+        assert!(displayed.ends_with('…'));
+        assert!(displayed.len() <= DISPLAY_LINE_MAX_BYTES + '…'.len_utf8());
+        assert_eq!(
+            log.display_lines(0, 3),
+            vec![displayed, "second".to_owned(), "third".to_owned()]
+        );
+
+        let full = log.line(0).unwrap();
+        assert_eq!(full.len(), long_len);
+        assert_eq!(
+            log.lines(0, 3),
+            vec![full, "second".to_owned(), "third".to_owned()]
+        );
+    }
+
+    #[test]
+    fn streaming_utf16_oversized_block_caps_display_line() {
+        let dir = TempDir::new("display-cap-utf16");
+        let path = dir.file("utf16-large.log");
+        let long_chars = (MAX_CACHEABLE_BLOCK_BYTES as usize / 2) + 2048;
+        let mut bytes = utf16_le("first\r\n");
+        for _ in 0..long_chars {
+            bytes.extend_from_slice(&0x0061u16.to_le_bytes());
+        }
+        for unit in "\nsecond\r\n".encode_utf16() {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        }
+        fs::write(&path, bytes).unwrap();
+
+        let mut log = LogFile::open(&path).unwrap();
+        assert_eq!(log.status().encoding, EncodingKind::Utf16Le);
+        assert_eq!(log.line_count(), 3);
+        let displayed = log.display_lines(0, 3);
+        assert_eq!(displayed.len(), 3);
+        assert_eq!(displayed[0], "first");
+        assert!(displayed[1].ends_with('…'));
+        assert!(displayed[1].len() <= DISPLAY_LINE_MAX_BYTES + '…'.len_utf8());
+        assert_eq!(displayed[2], "second");
     }
 }

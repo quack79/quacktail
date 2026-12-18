@@ -2,7 +2,7 @@
 //! Encoding detection (owned by the tail engine piece; see `engine/mod.rs`).
 
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io;
 
 use super::EncodingKind;
 
@@ -117,7 +117,7 @@ fn is_valid_utf8_sample(sample: &[u8]) -> bool {
 /// For UTF-16 encodings only 2-byte aligned code units are considered and
 /// `from` must be even.
 pub fn for_each_newline<F>(
-    file: &mut File,
+    file: &File,
     kind: EncodingKind,
     from: u64,
     to: u64,
@@ -132,7 +132,7 @@ where
 /// Like [`for_each_newline`], also reporting the absolute offset reached after
 /// each streamed chunk so callers can display indexing progress.
 pub fn for_each_newline_with_progress<F, P>(
-    file: &mut File,
+    file: &File,
     kind: EncodingKind,
     from: u64,
     to: u64,
@@ -147,7 +147,6 @@ where
         return Ok(());
     }
 
-    file.seek(SeekFrom::Start(from))?;
     let mut remaining = to - from;
     let buf_len = remaining.min(SCAN_BUF_BYTES as u64) as usize;
     let mut buf = vec![0u8; buf_len.max(1)];
@@ -160,7 +159,7 @@ where
 
         while remaining > 0 {
             let want = remaining.min(buf.len() as u64) as usize;
-            let n = file.read(&mut buf[..want])?;
+            let n = super::read_some_at(file, chunk_start, &mut buf[..want])?;
             if n == 0 {
                 break;
             }
@@ -196,7 +195,7 @@ where
     } else {
         while remaining > 0 {
             let want = remaining.min(buf.len() as u64) as usize;
-            let n = file.read(&mut buf[..want])?;
+            let n = super::read_some_at(file, chunk_start, &mut buf[..want])?;
             if n == 0 {
                 break;
             }
@@ -313,6 +312,273 @@ fn decode_utf16_lines(bytes: &[u8], kind: EncodingKind) -> Vec<String> {
     }
 
     lines
+}
+
+/// Streams lines `skip_lines..skip_lines + take_lines` from a byte range that
+/// starts at a line boundary, reading bounded chunks from `file` (positional
+/// reads). Each returned line is capped at `max_line_bytes` original bytes with
+/// a trailing ellipsis when `Some`; the cached block path allocates the whole
+/// range instead, so this keeps a single giant record bounded in memory and
+/// stops early once the last requested display line is complete.
+pub(crate) fn decode_range_streaming(
+    file: &File,
+    kind: EncodingKind,
+    start: u64,
+    end: u64,
+    skip_lines: usize,
+    take_lines: usize,
+    max_line_bytes: Option<usize>,
+) -> io::Result<Vec<String>> {
+    let mut out = Vec::new();
+    if take_lines == 0 || start >= end {
+        return Ok(out);
+    }
+    let end_line = skip_lines.saturating_add(take_lines);
+    let span = end - start;
+    let buf_len = span.min(SCAN_BUF_BYTES as u64).max(1) as usize;
+    let mut buf = vec![0u8; buf_len];
+    if is_utf16(kind) {
+        decode_utf16_range_streaming(
+            file,
+            kind,
+            &mut buf,
+            start,
+            span,
+            skip_lines,
+            end_line,
+            max_line_bytes,
+            &mut out,
+        )?;
+    } else {
+        decode_byte_range_streaming(
+            file,
+            kind,
+            &mut buf,
+            start,
+            span,
+            skip_lines,
+            end_line,
+            max_line_bytes,
+            &mut out,
+        )?;
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_byte_range_streaming(
+    file: &File,
+    kind: EncodingKind,
+    buf: &mut [u8],
+    mut offset: u64,
+    mut remaining: u64,
+    skip_lines: usize,
+    end_line: usize,
+    max_line_bytes: Option<usize>,
+    out: &mut Vec<String>,
+) -> io::Result<()> {
+    let mut line_no = 0usize;
+    let mut current: Vec<u8> = Vec::new();
+    let mut truncated = false;
+    let mut line_has_bytes = false;
+    let mut done = false;
+
+    while remaining > 0 && !done {
+        let want = remaining.min(buf.len() as u64) as usize;
+        let n = super::read_some_at(file, offset, &mut buf[..want])?;
+        if n == 0 {
+            break;
+        }
+        offset += n as u64;
+        remaining -= n as u64;
+        let mut slice = &buf[..n];
+        while !slice.is_empty() && !done {
+            match memchr::memchr(b'\n', slice) {
+                Some(idx) => {
+                    let segment = &slice[..idx];
+                    if !segment.is_empty() {
+                        line_has_bytes = true;
+                        let in_range = line_no >= skip_lines && line_no < end_line;
+                        if in_range && !truncated {
+                            match max_line_bytes {
+                                Some(cap) if segment.len() > cap.saturating_sub(current.len()) => {
+                                    let room = cap.saturating_sub(current.len());
+                                    current.extend_from_slice(&segment[..room]);
+                                    truncated = true;
+                                    emit_truncated(kind, &current, out);
+                                    current.clear();
+                                    if line_no + 1 >= end_line {
+                                        done = true;
+                                    }
+                                }
+                                _ => current.extend_from_slice(segment),
+                            }
+                        }
+                    }
+                    if !done {
+                        let in_range = line_no >= skip_lines && line_no < end_line;
+                        if in_range && !truncated {
+                            if current.last() == Some(&b'\r') {
+                                current.pop();
+                            }
+                            out.push(decode_raw(kind, &current));
+                        }
+                        line_no += 1;
+                        current.clear();
+                        truncated = false;
+                        line_has_bytes = false;
+                        if line_no >= end_line {
+                            done = true;
+                        }
+                    }
+                    slice = &slice[idx + 1..];
+                }
+                None => {
+                    line_has_bytes = true;
+                    let in_range = line_no >= skip_lines && line_no < end_line;
+                    if in_range && !truncated {
+                        match max_line_bytes {
+                            Some(cap) if slice.len() > cap.saturating_sub(current.len()) => {
+                                let room = cap.saturating_sub(current.len());
+                                current.extend_from_slice(&slice[..room]);
+                                truncated = true;
+                                emit_truncated(kind, &current, out);
+                                current.clear();
+                                if line_no + 1 >= end_line {
+                                    done = true;
+                                }
+                            }
+                            _ => current.extend_from_slice(slice),
+                        }
+                    }
+                    slice = &[];
+                }
+            }
+        }
+    }
+    if !done {
+        let in_range = line_no >= skip_lines && line_no < end_line;
+        if in_range && !truncated && line_has_bytes {
+            out.push(decode_raw(kind, &current));
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn decode_utf16_range_streaming(
+    file: &File,
+    kind: EncodingKind,
+    buf: &mut [u8],
+    mut offset: u64,
+    mut remaining: u64,
+    skip_lines: usize,
+    end_line: usize,
+    max_line_bytes: Option<usize>,
+    out: &mut Vec<String>,
+) -> io::Result<()> {
+    let little_endian = matches!(kind, EncodingKind::Utf16Le);
+    let mut line_no = 0usize;
+    let mut current: Vec<u8> = Vec::new();
+    let mut truncated = false;
+    let mut line_has_bytes = false;
+    let mut pending: Option<u8> = None;
+    let mut done = false;
+
+    while remaining > 0 && !done {
+        let want = remaining.min(buf.len() as u64) as usize;
+        let n = super::read_some_at(file, offset, &mut buf[..want])?;
+        if n == 0 {
+            break;
+        }
+        offset += n as u64;
+        remaining -= n as u64;
+        for &byte in &buf[..n] {
+            let Some(first) = pending.take() else {
+                pending = Some(byte);
+                continue;
+            };
+            let unit = if little_endian {
+                u16::from(first) | (u16::from(byte) << 8)
+            } else {
+                (u16::from(first) << 8) | u16::from(byte)
+            };
+            if unit == 0x000A {
+                let in_range = line_no >= skip_lines && line_no < end_line;
+                if in_range && !truncated {
+                    if current.len() >= 2 && last_code_unit(&current, little_endian) == 0x000D {
+                        current.truncate(current.len() - 2);
+                    }
+                    out.push(decode_raw(kind, &current));
+                }
+                line_no += 1;
+                current.clear();
+                truncated = false;
+                line_has_bytes = false;
+                if line_no >= end_line {
+                    done = true;
+                    break;
+                }
+            } else {
+                line_has_bytes = true;
+                let in_range = line_no >= skip_lines && line_no < end_line;
+                if in_range && !truncated {
+                    match max_line_bytes {
+                        Some(cap) if current.len() + 2 > cap => {
+                            truncated = true;
+                            emit_truncated(kind, &current, out);
+                            current.clear();
+                            if line_no + 1 >= end_line {
+                                done = true;
+                                break;
+                            }
+                        }
+                        _ => current.extend_from_slice(&[first, byte]),
+                    }
+                }
+            }
+        }
+    }
+    if !done {
+        if let Some(first) = pending.take() {
+            line_has_bytes = true;
+            let in_range = line_no >= skip_lines && line_no < end_line;
+            if in_range && !truncated {
+                match max_line_bytes {
+                    Some(cap) if current.len() + 1 > cap => {
+                        truncated = true;
+                        emit_truncated(kind, &current, out);
+                        current.clear();
+                    }
+                    _ => current.push(first),
+                }
+            }
+        }
+        let in_range = line_no >= skip_lines && line_no < end_line;
+        if in_range && !truncated && line_has_bytes {
+            out.push(decode_raw(kind, &current));
+        }
+    }
+    Ok(())
+}
+
+fn last_code_unit(bytes: &[u8], little_endian: bool) -> u16 {
+    let lo = bytes[bytes.len() - 2];
+    let hi = bytes[bytes.len() - 1];
+    if little_endian {
+        u16::from(lo) | (u16::from(hi) << 8)
+    } else {
+        (u16::from(lo) << 8) | u16::from(hi)
+    }
+}
+
+fn emit_truncated(kind: EncodingKind, bytes: &[u8], out: &mut Vec<String>) {
+    let mut text = decode_raw(kind, bytes);
+    if matches!(kind, EncodingKind::Utf8 | EncodingKind::Utf8Bom) && text.ends_with('\u{FFFD}') {
+        text.pop();
+    }
+    text.push('…');
+    out.push(text);
 }
 
 fn decode_raw(kind: EncodingKind, bytes: &[u8]) -> String {

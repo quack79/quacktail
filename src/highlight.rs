@@ -14,7 +14,12 @@
 //! - `highlight(line)` computes both in one pass for the row cache.
 //! - `color_for(line)` is the legacy whole-line text colour helper.
 
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::ops::Range;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::Arc;
 
 use regex::{Regex, RegexBuilder};
 
@@ -157,6 +162,7 @@ pub fn contrast_color(background: Rgb) -> Rgb {
     }
 }
 
+#[derive(Clone)]
 struct CompiledRule {
     regex: Regex,
     text_coloring: bool,
@@ -194,8 +200,22 @@ impl CompiledRule {
 }
 
 /// Compiled rule set for one view.
+#[derive(Clone)]
 pub struct Highlighter {
     rules: Vec<CompiledRule>,
+    activity_signature: u64,
+}
+
+fn rule_activity_signature(rules: &[KeywordRule]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    for rule in rules {
+        rule.keyword.hash(&mut hasher);
+        rule.match_regular_expression.hash(&mut hasher);
+        rule.match_case_sensitive.hash(&mut hasher);
+        rule.log_hit_counter.hash(&mut hasher);
+        rule.alert_highlight.hash(&mut hasher);
+    }
+    hasher.finish()
 }
 
 impl Highlighter {
@@ -204,6 +224,7 @@ impl Highlighter {
     pub fn new(rules: &[KeywordRule]) -> Highlighter {
         Highlighter {
             rules: rules.iter().filter_map(CompiledRule::compile).collect(),
+            activity_signature: rule_activity_signature(rules),
         }
     }
 
@@ -304,6 +325,16 @@ impl Highlighter {
         self.rules.iter().any(|rule| rule.alert)
     }
 
+    /// Whether any rule asks for hit-counter or alert activity tracking. When
+    /// this is false appended lines never need to be decoded for activity.
+    pub fn has_activity_rules(&self) -> bool {
+        self.has_hit_counter() || self.has_alert()
+    }
+
+    pub(crate) fn activity_signature(&self) -> u64 {
+        self.activity_signature
+    }
+
     /// Legacy helper: whole-line foreground colour from the first matching
     /// colouring rule, or `None` when no rule matches or the line keeps the
     /// default text colour.
@@ -355,17 +386,77 @@ pub struct ActivityUpdate {
     pub reset: bool,
 }
 
+/// Lines evaluated synchronously per call (and per background worker chunk).
+const ACTIVITY_CHUNK_LINES: usize = 1024;
+
+/// Appended ranges larger than this are matched on a background thread so
+/// catching up after Pause or an offline period never blocks the UI frame.
+const ACTIVITY_BACKGROUND_LINES: usize = 4096;
+
+struct ActivityJob {
+    generation: u64,
+    start: usize,
+    signature: u64,
+    cancel: Arc<AtomicBool>,
+    receiver: Receiver<ActivityJobResult>,
+}
+
+struct ActivityJobResult {
+    lines_processed: usize,
+    counted: usize,
+    alert: bool,
+}
+
 /// Tracks appended lines of one view for hit counters and alert markers.
 ///
 /// The initial load is never counted: a baseline is recorded at open and
 /// refreshed without counting when indexing finishes or the file is reloaded
 /// (rotation/truncation). Later appends are matched against the rules and
-/// increment the counter at most once per line (merged matching rules, as in
-/// C# `MatchesKeyword`).
-#[derive(Debug, Default)]
+/// increment the counter at most once per line (merged matching rules, as in C#
+/// `MatchesKeyword`). Large catch-up ranges are scanned in bounded chunks on a
+/// background worker (discarded when the log generation changes), and views
+/// with no counter/alert rules skip appended-line decoding entirely.
+#[derive(Default)]
 pub struct ActivityTracker {
     baseline: Option<(u64, usize)>,
     hits: u32,
+    job: Option<ActivityJob>,
+}
+
+fn scan_activity_chunked(
+    reader: &mut crate::engine::LogFile,
+    highlighter: &Highlighter,
+    start: usize,
+    target: usize,
+    cancel: &AtomicBool,
+) -> ActivityJobResult {
+    let mut cursor = start;
+    let mut counted = 0usize;
+    let mut alert = false;
+    while cursor < target {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let chunk = (target - cursor).min(ACTIVITY_CHUNK_LINES);
+        let lines = reader.lines(cursor, chunk);
+        if lines.is_empty() {
+            break;
+        }
+        let got = lines.len();
+        for line in &lines {
+            let activity = highlighter.activity(line);
+            if activity.hit_counter {
+                counted += 1;
+            }
+            alert |= activity.alert;
+        }
+        cursor += got;
+    }
+    ActivityJobResult {
+        lines_processed: cursor.saturating_sub(start),
+        counted,
+        alert,
+    }
 }
 
 impl ActivityTracker {
@@ -374,6 +465,7 @@ impl ActivityTracker {
         Self {
             baseline: Some((generation, line_count)),
             hits: 0,
+            job: None,
         }
     }
 
@@ -381,10 +473,22 @@ impl ActivityTracker {
         self.hits
     }
 
+    /// Whether a background activity scan is still running.
+    pub fn is_busy(&self) -> bool {
+        self.job.is_some()
+    }
+
     /// Resets the counter and baseline without counting anything.
     pub fn reset(&mut self) {
+        self.discard_job();
         self.baseline = None;
         self.hits = 0;
+    }
+
+    fn discard_job(&mut self) {
+        if let Some(job) = self.job.take() {
+            job.cancel.store(true, Ordering::Relaxed);
+        }
     }
 
     /// Syncs against `log` after polling it. `reset_baseline` is true while the
@@ -399,6 +503,7 @@ impl ActivityTracker {
     ) -> ActivityUpdate {
         let line_count = log.line_count();
         if reset_baseline {
+            self.discard_job();
             self.baseline = Some((reload_generation, line_count));
             self.hits = 0;
             return ActivityUpdate {
@@ -407,6 +512,7 @@ impl ActivityTracker {
             };
         }
         let Some((baseline_generation, baseline_lines)) = self.baseline else {
+            self.discard_job();
             self.baseline = Some((reload_generation, line_count));
             return ActivityUpdate {
                 hits: self.hits,
@@ -415,10 +521,61 @@ impl ActivityTracker {
             };
         };
         if baseline_generation != reload_generation || line_count < baseline_lines {
+            self.discard_job();
             self.baseline = Some((reload_generation, line_count));
             self.hits = 0;
             return ActivityUpdate {
                 reset: true,
+                ..ActivityUpdate::default()
+            };
+        }
+
+        let signature = highlighter.activity_signature();
+        if self.job.as_ref().is_some_and(|job| {
+            job.generation != reload_generation
+                || job.signature != signature
+                || job.start < baseline_lines
+        }) {
+            self.discard_job();
+        }
+        if let Some(job) = self.job.as_ref() {
+            match job.receiver.try_recv() {
+                Ok(result) => {
+                    let job = self.job.take().expect("job was checked above");
+                    self.hits = self
+                        .hits
+                        .saturating_add(u32::try_from(result.counted).unwrap_or(u32::MAX));
+                    let processed = result.lines_processed;
+                    self.baseline = Some((reload_generation, job.start.saturating_add(processed)));
+                    return ActivityUpdate {
+                        hits: self.hits,
+                        counted: result.counted > 0,
+                        alert: result.alert,
+                        reset: false,
+                    };
+                }
+                Err(TryRecvError::Empty) => {
+                    return ActivityUpdate {
+                        hits: self.hits,
+                        reset: false,
+                        ..ActivityUpdate::default()
+                    };
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.discard_job();
+                    return ActivityUpdate {
+                        hits: self.hits,
+                        reset: false,
+                        ..ActivityUpdate::default()
+                    };
+                }
+            }
+        }
+
+        if !highlighter.has_activity_rules() {
+            self.baseline = Some((reload_generation, line_count));
+            return ActivityUpdate {
+                hits: self.hits,
                 ..ActivityUpdate::default()
             };
         }
@@ -429,22 +586,64 @@ impl ActivityTracker {
             };
         }
 
-        let start = baseline_lines;
-        let count = line_count - start;
-        let lines = log.lines(start, count);
+        let count = line_count - baseline_lines;
+        if count > ACTIVITY_BACKGROUND_LINES {
+            if let Ok(mut reader) = log.clone_for_search() {
+                let highlighter = highlighter.clone();
+                let cancel = Arc::new(AtomicBool::new(false));
+                let worker_cancel = Arc::clone(&cancel);
+                let (sender, receiver) = mpsc::channel();
+                let start = baseline_lines;
+                let target = line_count;
+                let spawn = std::thread::Builder::new()
+                    .name("quacktail-activity".to_owned())
+                    .spawn(move || {
+                        let result = scan_activity_chunked(
+                            &mut reader,
+                            &highlighter,
+                            start,
+                            target,
+                            &worker_cancel,
+                        );
+                        let _ = sender.send(result);
+                    });
+                if spawn.is_ok() {
+                    self.job = Some(ActivityJob {
+                        generation: reload_generation,
+                        start: baseline_lines,
+                        signature,
+                        cancel,
+                        receiver,
+                    });
+                    return ActivityUpdate {
+                        hits: self.hits,
+                        reset: false,
+                        ..ActivityUpdate::default()
+                    };
+                }
+            }
+        }
+
+        let mut cursor = baseline_lines;
         let mut counted = false;
         let mut alert = false;
-        for line in &lines {
-            let activity = highlighter.activity(line);
-            if activity.hit_counter {
-                counted = true;
-                self.hits = self.hits.saturating_add(1);
+        while cursor < line_count {
+            let chunk = (line_count - cursor).min(ACTIVITY_CHUNK_LINES);
+            let lines = log.lines(cursor, chunk);
+            if lines.is_empty() {
+                break;
             }
-            alert |= activity.alert;
+            for line in &lines {
+                let activity = highlighter.activity(line);
+                if activity.hit_counter {
+                    counted = true;
+                    self.hits = self.hits.saturating_add(1);
+                }
+                alert |= activity.alert;
+            }
+            cursor += lines.len();
+            self.baseline = Some((reload_generation, cursor));
         }
-        // If the reader returned fewer lines than requested, keep the
-        // baseline at the last line actually inspected.
-        self.baseline = Some((reload_generation, start + lines.len()));
         ActivityUpdate {
             hits: self.hits,
             counted,
@@ -879,5 +1078,135 @@ mod tests {
         assert_eq!(contrast_color([0, 0, 0]), [255, 255, 255]);
         assert_eq!(contrast_color(ERROR_RGB), [0, 0, 0]);
         assert_eq!(contrast_color(WARN_RGB), [0, 0, 0]);
+    }
+
+    #[test]
+    fn activity_sync_skips_reading_when_no_activity_rules() {
+        use std::fs;
+        use std::path::PathBuf;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "quacktail_activity_skip_{}_{}",
+            std::process::id(),
+            id
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path: PathBuf = dir.join("skip.log");
+        fs::write(&path, "ERROR one\nplain\n").unwrap();
+
+        let highlighter = Highlighter::defaults();
+        assert!(!highlighter.has_activity_rules());
+        let mut log = crate::engine::LogFile::open(&path).unwrap();
+        let generation = log.reload_generation();
+        let mut tracker = ActivityTracker::new(generation, 0);
+
+        // Truncate the file behind the reader's back: the tracker must update
+        // its baseline from the line count without decoding appended lines.
+        drop(
+            fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&path)
+                .unwrap(),
+        );
+
+        let update = tracker.sync(&highlighter, &mut log, generation, false);
+        assert!(!update.counted);
+        assert!(!update.alert);
+        assert!(!update.reset);
+        assert!(!tracker.is_busy());
+        assert_eq!(tracker.baseline, Some((generation, 2)));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn activity_large_catch_up_runs_in_background_and_counts_all_lines() {
+        use crate::config::KeywordRule;
+        use std::fs;
+        use std::io::Write as _;
+        use std::path::PathBuf;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{Duration, Instant};
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "quacktail_activity_bg_{}_{}",
+            std::process::id(),
+            id
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path: PathBuf = dir.join("large.log");
+        let total = 60_000usize;
+        let mut content = String::with_capacity(total * 12);
+        for i in 0..total {
+            if i % 100 == 0 {
+                content.push_str("ERROR boom\n");
+            } else {
+                content.push_str("plain line\n");
+            }
+        }
+        fs::write(&path, &content).unwrap();
+
+        let highlighter = Highlighter::new(&[KeywordRule {
+            keyword: "ERROR".into(),
+            log_hit_counter: true,
+            alert_highlight: Some(true),
+            ..KeywordRule::default()
+        }]);
+        assert!(highlighter.has_activity_rules());
+        let mut log = crate::engine::LogFile::open(&path).unwrap();
+        let generation = log.reload_generation();
+        let mut tracker = ActivityTracker::new(generation, 0);
+
+        let first = tracker.sync(&highlighter, &mut log, generation, false);
+        assert!(
+            !first.counted,
+            "large catch-up must not block the first sync"
+        );
+        assert_eq!(first.hits, 0);
+        assert!(tracker.is_busy());
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let update = loop {
+            let update = tracker.sync(&highlighter, &mut log, generation, false);
+            if !tracker.is_busy() {
+                break update;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "background activity scan timed out"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        let expected = total.div_ceil(100);
+        assert!(update.counted);
+        assert!(update.alert);
+        assert_eq!(update.hits, expected as u32);
+        assert_eq!(tracker.hits(), expected as u32);
+        assert_eq!(tracker.baseline, Some((generation, total)));
+
+        // New large appends start another background job; a baseline reset
+        // discards it without letting its counts leak into the new generation.
+        {
+            let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+            for _ in 0..20_000 {
+                writeln!(file, "ERROR new").unwrap();
+            }
+        }
+        assert!(log.poll());
+        let started = tracker.sync(&highlighter, &mut log, generation, false);
+        assert_eq!(started.hits, expected as u32);
+        assert!(tracker.is_busy());
+        let reset = tracker.sync(&highlighter, &mut log, generation, true);
+        assert!(reset.reset);
+        assert!(!tracker.is_busy());
+        assert_eq!(tracker.hits(), 0);
+        std::thread::sleep(Duration::from_millis(20));
+        let after = tracker.sync(&highlighter, &mut log, generation, false);
+        assert_eq!(after.hits, 0);
+        assert!(!after.counted);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

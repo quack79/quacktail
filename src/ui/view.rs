@@ -1153,11 +1153,11 @@ pub(crate) fn central_ui(ui: &mut Ui, state: &mut UiState) {
                             .filter_map(|row| {
                                 let file_row =
                                     quickbar::display_to_file(Some(filter), row, file_line_count)?;
-                                log.line(file_row).map(|line| (file_row, line))
+                                log.display_line(file_row).map(|line| (file_row, line))
                             })
                             .collect()
                     } else {
-                        log.lines(row_range.start, row_range.len())
+                        log.display_lines(row_range.start, row_range.len())
                             .into_iter()
                             .enumerate()
                             .map(|(offset, line)| (row_range.start + offset, line))
@@ -1473,7 +1473,8 @@ pub(crate) fn central_ui(ui: &mut Ui, state: &mut UiState) {
             view_response.request_focus();
             if let Some((row, char_index)) = cell {
                 if row < line_count {
-                    let line = row_file_index(tab, row).and_then(|file_row| tab.log.line(file_row));
+                    let line = row_file_index(tab, row)
+                        .and_then(|file_row| tab.log.display_line(file_row));
                     if let Some(line) = line {
                         if let Some(range) = selection::word_at_char(&line, char_index) {
                             tab.view.selection.click_word(row, range);
