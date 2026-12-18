@@ -105,7 +105,45 @@ struct Plain {
     indexed_len: u64,
     /// Whether the last indexed line currently lacks a terminating newline.
     unterminated_last: bool,
+    /// Raw bytes at the end of the indexed region, used to notice in-place
+    /// rewrites that keep or grow the file length.
+    fingerprint: TailFingerprint,
     cache: BlockCache,
+}
+
+/// Bytes sampled at the end of the indexed region for rewrite detection.
+const FINGERPRINT_BYTES: u64 = 64;
+
+/// Small raw-byte fingerprint of the tail of the indexed content.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct TailFingerprint {
+    bytes: Vec<u8>,
+}
+
+impl TailFingerprint {
+    fn read(file: &mut File, end: u64) -> std::io::Result<Self> {
+        let len = end.min(FINGERPRINT_BYTES);
+        if len == 0 {
+            return Ok(Self::default());
+        }
+        let mut bytes = vec![0u8; len as usize];
+        file.seek(SeekFrom::Start(end - len))?;
+        file.read_exact(&mut bytes)?;
+        Ok(Self { bytes })
+    }
+
+    fn matches(&self, file: &mut File, end: u64) -> std::io::Result<bool> {
+        if self.bytes.is_empty() {
+            return Ok(true);
+        }
+        if end < self.bytes.len() as u64 {
+            return Ok(false);
+        }
+        let mut bytes = vec![0u8; self.bytes.len()];
+        file.seek(SeekFrom::Start(end - self.bytes.len() as u64))?;
+        file.read_exact(&mut bytes)?;
+        Ok(bytes == self.bytes)
+    }
 }
 
 struct Gzip {
@@ -234,6 +272,7 @@ impl LogFile {
                 line_count: plain.line_count,
                 indexed_len: plain.indexed_len,
                 unterminated_last: plain.unterminated_last,
+                fingerprint: plain.fingerprint.clone(),
                 cache: BlockCache::default(),
             }),
             Content::Gzip(gzip) => Content::Gzip(Gzip {
@@ -419,10 +458,19 @@ impl LogFile {
                         && !plain.indexed_len.is_multiple_of(2))
                 {
                     PollAction::Reload
-                } else if len > plain.indexed_len {
-                    PollAction::Extend(len)
                 } else {
-                    PollAction::None
+                    let rewritten =
+                        match plain.fingerprint.matches(&mut self.file, plain.indexed_len) {
+                            Ok(same) => !same,
+                            Err(_) => true,
+                        };
+                    if rewritten {
+                        PollAction::Reload
+                    } else if len > plain.indexed_len {
+                        PollAction::Extend(len)
+                    } else {
+                        PollAction::None
+                    }
                 }
             }
             Content::Gzip(gzip) => {
@@ -548,6 +596,8 @@ impl LogFile {
                         line_count,
                         indexed_len: bytes_covered,
                         unterminated_last,
+                        fingerprint: TailFingerprint::read(&mut self.file, bytes_covered)
+                            .unwrap_or_default(),
                         cache: BlockCache::default(),
                     };
                     if len > bytes_covered {
@@ -714,9 +764,18 @@ impl Plain {
             count += 1;
         }
 
+        let fingerprint = match TailFingerprint::read(file, new_len) {
+            Ok(fingerprint) => fingerprint,
+            Err(err) => {
+                self.checkpoints.truncate(original_checkpoints);
+                return Err(format!("read failed: {err}"));
+            }
+        };
+
         self.line_count = count;
         self.indexed_len = new_len;
         self.unterminated_last = count > 0 && !ends_with_newline;
+        self.fingerprint = fingerprint;
         self.cache.clear();
         Ok(())
     }
@@ -781,6 +840,8 @@ fn load_path(path: &Path) -> Result<Loaded, String> {
     let (checkpoints, line_count, unterminated_last) =
         build_index(&mut file, kind, bom_len, disk_len)
             .map_err(|err| format!("index {} failed: {err}", path.display()))?;
+    let fingerprint = TailFingerprint::read(&mut file, disk_len)
+        .map_err(|err| format!("read {} failed: {err}", path.display()))?;
 
     Ok(Loaded {
         encoding: kind,
@@ -791,6 +852,7 @@ fn load_path(path: &Path) -> Result<Loaded, String> {
             line_count,
             indexed_len: disk_len,
             unterminated_last,
+            fingerprint,
             cache: BlockCache::default(),
         }),
     })
@@ -1201,6 +1263,41 @@ mod tests {
         assert_eq!(log.status().size_bytes, 4);
         assert_eq!(log.line(0).as_deref(), Some("new"));
         assert_eq!(log.line(1), None);
+        assert!(!log.poll());
+    }
+
+    #[test]
+    fn same_size_rewrite_reloads() {
+        let dir = TempDir::new("rewrite-same");
+        let path = dir.file("rewrite.log");
+        fs::write(&path, b"old-one\nold-two\n").unwrap();
+
+        let mut log = LogFile::open(&path).unwrap();
+        assert_eq!(log.reload_generation(), 0);
+        assert!(!log.poll());
+
+        fs::write(&path, b"new-one\nnew-two\n").unwrap();
+        assert!(log.poll());
+        assert_eq!(log.reload_generation(), 1);
+        assert_eq!(log.line_count(), 2);
+        assert_eq!(log.lines(0, 5), vec!["new-one", "new-two"]);
+        assert!(!log.poll());
+    }
+
+    #[test]
+    fn larger_rewrite_reloads_instead_of_extending() {
+        let dir = TempDir::new("rewrite-larger");
+        let path = dir.file("rewrite.log");
+        fs::write(&path, b"old-one\nold-two\n").unwrap();
+
+        let mut log = LogFile::open(&path).unwrap();
+        assert!(!log.poll());
+
+        fs::write(&path, b"new-one\nnew-two\nnew-three\n").unwrap();
+        assert!(log.poll());
+        assert_eq!(log.reload_generation(), 1);
+        assert_eq!(log.line_count(), 3);
+        assert_eq!(log.lines(0, 5), vec!["new-one", "new-two", "new-three"]);
         assert!(!log.poll());
     }
 
