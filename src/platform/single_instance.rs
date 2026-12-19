@@ -99,6 +99,25 @@ pub fn take_pending() -> Vec<Vec<PathBuf>> {
         .unwrap_or_default()
 }
 
+/// Queues one batch of paths received outside the command line (single
+/// instance forwarding or macOS open-document events) for the UI thread, and
+/// wakes the window.
+pub fn push_pending(paths: Vec<PathBuf>) {
+    if let Ok(mut pending) = PENDING.lock() {
+        pending.push(paths);
+    }
+    request_repaint();
+}
+
+/// Requests an egui repaint when a UI context has been registered.
+fn request_repaint() {
+    if let Ok(slot) = REPAINT_CTX.lock() {
+        if let Some(ctx) = slot.as_ref() {
+            ctx.request_repaint();
+        }
+    }
+}
+
 /// Claims single-instance ownership or forwards `paths` to the running
 /// process. A secondary launch returns [`Instance::Secondary`] only after the
 /// message was delivered and acknowledged; otherwise an error is returned and
@@ -627,14 +646,7 @@ fn handle_connection_with_timeout(mut conn: Conn, timeout: Duration) {
         "received {} path(s) from another launch",
         paths.len()
     ));
-    if let Ok(mut pending) = PENDING.lock() {
-        pending.push(paths);
-    }
-    if let Ok(slot) = REPAINT_CTX.lock() {
-        if let Some(ctx) = slot.as_ref() {
-            ctx.request_repaint();
-        }
-    }
+    push_pending(paths);
     if write_ack_with_timeout(&mut conn, timeout).is_err() {
         return;
     }
@@ -1261,6 +1273,8 @@ mod tests {
     use std::sync::mpsc;
 
     static NEXT_TAG: AtomicU64 = AtomicU64::new(0);
+    /// Serializes tests that read or write the process-wide pending queue.
+    static PENDING_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     fn unique_tag() -> String {
         let n = NEXT_TAG.fetch_add(1, Ordering::Relaxed);
@@ -1450,6 +1464,9 @@ mod tests {
 
     #[test]
     fn stalled_client_does_not_block_next_launch() {
+        let _pending_guard = PENDING_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
         let tag = unique_tag();
         let listener = bind_listener(&tag).expect("bind");
         spawn_listener(listener);
@@ -1476,6 +1493,20 @@ mod tests {
         );
         drop(stalled);
         cleanup_socket(&tag);
+    }
+
+    #[test]
+    fn push_pending_queues_batches_for_the_ui() {
+        let _pending_guard = PENDING_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let _ = take_pending();
+        let first = PathBuf::from("/tmp/quacktail-open-a.log");
+        let second = PathBuf::from("/tmp/quacktail-open-b.qtsession");
+        push_pending(vec![first.clone()]);
+        push_pending(vec![second.clone()]);
+        assert_eq!(take_pending(), vec![vec![first], vec![second]]);
+        assert!(take_pending().is_empty());
     }
 
     #[test]

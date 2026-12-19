@@ -460,6 +460,42 @@ other windows while enabled and releases when disabled.
 | Theme | View > Light / Dark / Follow system; change macOS appearance; restart | UI switches immediately; Follow system tracks while running; choice persists |
 | Quick filter | Enter keyword in quick keyword bar, tick Filter/Invert, follow appends | Matching/non-matching lines only shown as configured; progress is non-blocking; appended lines are tested |
 
+### M17. Finder Open With and Dock icon drop
+
+1. Quit QuackTail. In Finder, right-click a `.log` file, a `.gz` file, a
+   `.qtsession` file, and a file with another extension, and check **Open
+   With**: QuackTail is listed as an alternate (not the default), and the
+   other file type is reachable through **Open With > Other**.
+2. Choose QuackTail for each file type to launch it.
+3. With QuackTail already running, repeat **Open With** for a `.log`, a `.gz`,
+   and a `.qtsession`.
+4. Drag one `.log`, one `.gz`, and one `.qtsession` onto the QuackTail Dock
+   icon (with QuackTail running and while closed).
+
+Expected: at launch, each file opens in the first window (logs as tabs, `.gz`
+as snapshots, `.qtsession` restoring its views); while running, each opens as a
+new tab in the existing instance (including single instance forwarding); Dock
+drops behave the same way. QuackTail does not become the default handler for
+any file type.
+
+### M18. Quit Apple Event and default-handler registration
+
+1. With QuackTail running, run
+   `osascript -e 'tell application "QuackTail" to quit'` from Terminal and
+   confirm the command succeeds, the process exits, and no crash log appears.
+2. Check `defaults read` / Finder Get Info (**Open with**) for a `.log` and a
+   `.txt` file and confirm the default app has not been changed to QuackTail.
+3. Optionally verify the document type keys with
+   `/usr/libexec/PlistBuddy -c "Print :CFBundleDocumentTypes" \
+   QuackTail.app/Contents/Info.plist` and
+   `... :UTExportedTypeDeclarations`.
+
+Expected: the Apple Event quit closes QuackTail cleanly; QuackTail remains an
+alternate handler (`LSHandlerRank` Alternate; generic `public.data` is `None`)
+and never becomes the default for logs, text, `.gz`, or `.qtsession` files;
+Info.plist declares the log/text, gzip, `.qtsession`, and generic data document
+types plus the exported `io.github.quack79.quacktail.session` type.
+
 ## Sign-off
 
 | OS | Version / build | Date | Tester | Result / bead links |

@@ -39,13 +39,18 @@
   the Windows GUI subsystem (no console window), embed `assets/icon/QuackTail.ico`
   plus a VERSIONINFO resource (generated in `build.rs` from `Cargo.toml`) in the
   executable and set the eframe window icon from the 256 px PNG.
-- **macOS bundle** (`assets/macos/QuackTail.icns`, `scripts/package-macos.sh`):
-  universal (aarch64 + x86_64, minimum macOS 11) `QuackTail.app` with
-  Info.plist identity `io.github.quack79.quacktail`, committed `.icns` icon,
-  ad-hoc signing performed by the packaging script, and Cmd-based shortcut
-  labels/menu items. Settings and logs live under
+- **macOS bundle** (`assets/macos/Info.plist`, `assets/macos/QuackTail.icns`,
+  `scripts/package-macos.sh`): universal (aarch64 + x86_64, minimum macOS 11)
+  `QuackTail.app` with Info.plist identity `io.github.quack79.quacktail`,
+  committed `.icns` icon, ad-hoc signing performed by the packaging script,
+  and Cmd-based shortcut labels/menu items. Settings and logs live under
   `~/Library/Application Support/QuackTail/`; portable mode uses a marker
-  beside the app.
+  beside the app. Finder **Open With**, double-click when QuackTail is the
+  chosen app, and dropping logs, `.gz`, or `.qtsession` files on the Dock icon
+  are supported: files open in the first window at launch and as new tabs in
+  the running instance. QuackTail registers as `LSHandlerRank` Alternate (never
+  the default app), and `osascript -e 'tell application "QuackTail" to quit'`
+  quits it via the standard Apple Event.
 - **Bench tool** (`src/bin/genlog.rs`): deterministic log generator (`gen
   --lines` / `--size`, optional `--gzip`) and real-time appender (`append
   --rate --duration`).

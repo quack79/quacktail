@@ -86,6 +86,18 @@ installer.
   `CFBundleVersion` `1.0.0`, `NSHighResolutionCapable`, and icon
   `QuackTail.icns` (generated from the `assets/icon/` PNGs by
   `scripts/generate-icns.sh` and committed at `assets/macos/QuackTail.icns`).
+- Finder **Open With**, double-click (when QuackTail is the chosen app), and
+  dropping logs, `.gz`, or `.qtsession` files onto the Dock icon are supported:
+  `kAEOpenDocuments` forwards files to the first window at launch and as new
+  tabs in the running instance (including single instance forwarding), and
+  `osascript -e 'tell application "QuackTail" to quit'` works via
+  `kAEQuitApplication`. `Info.plist` declares `CFBundleDocumentTypes`
+  (`public.log`/`public.plain-text`/`public.text`, `org.gnu.gnu-zip-archive`,
+  `io.github.quack79.quacktail.session` as Viewer/Alternate, and generic
+  `public.data` with `LSHandlerRank` None for Open With > Other) and
+  `UTExportedTypeDeclarations` for the exported
+  `io.github.quack79.quacktail.session` type (`.qtsession`, conforming to
+  `public.data`), so QuackTail never steals the default app.
 - Zip contents: `QuackTail.app` at the zip root plus `LICENSE`, `README.md`,
   and `THIRD-PARTY-LICENSES.html` beside it.
 - Packaged by `scripts/package-macos.sh`: builds both Rust targets with

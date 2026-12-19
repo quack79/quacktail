@@ -4,6 +4,8 @@
 
 pub mod cli;
 pub mod logging;
+#[cfg(target_os = "macos")]
+pub mod macos_open;
 pub mod single_instance;
 pub mod update;
 

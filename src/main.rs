@@ -52,6 +52,9 @@ fn main() -> eframe::Result {
         }
     };
 
+    #[cfg(target_os = "macos")]
+    quacktail::platform::macos_open::install_open_document_handler();
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("QuackTail")

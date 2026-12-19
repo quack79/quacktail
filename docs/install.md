@@ -29,6 +29,18 @@ downloaded copy, right-click `QuackTail.app` > **Open** (then confirm Open), or
 use **System Settings > Privacy & Security > Open Anyway** (macOS 15+, or if
 right-click Open is unavailable). After that it opens normally.
 
+## Opening files on macOS
+
+QuackTail handles Finder **Open With**, double-click when QuackTail is the
+chosen app, and dropping log, `.gz`, or `.qtsession` files onto the
+`QuackTail.app` Dock icon. Files open in the first window when QuackTail is
+launched this way, and as new tabs in the already-running instance (including
+via single instance forwarding). QuackTail is registered with
+`LSHandlerRank` **Alternate**, so it never steals the default app: choose it
+via Finder > **Open With** (or **Open With > Other** for other file types).
+To quit from a script or Terminal, run
+`osascript -e 'tell application "QuackTail" to quit'`.
+
 ## Portable mode
 
 Put an empty file named `portable` (or a `quacktail.json`) next to
