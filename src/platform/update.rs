@@ -192,13 +192,19 @@ fn build_update_agent(timeout: Duration) -> ureq::Agent {
     ureq::Agent::new_with_config(config)
 }
 
-fn fetch_release(agent: &ureq::Agent, url: &str) -> Result<CheckState, &'static str> {
-    let mut response = agent
+fn fetch_release(
+    agent: &ureq::Agent,
+    url: &str,
+    token: Option<&str>,
+) -> Result<CheckState, &'static str> {
+    let mut request = agent
         .get(url)
         .header("User-Agent", "QuackTail")
-        .header("Accept", "application/vnd.github+json")
-        .call()
-        .map_err(|error| classify_error(&error))?;
+        .header("Accept", "application/vnd.github+json");
+    if let Some(token) = token {
+        request = request.header("Authorization", format!("Bearer {token}"));
+    }
+    let mut response = request.call().map_err(|error| classify_error(&error))?;
     let body = response
         .body_mut()
         .read_to_string()
@@ -207,8 +213,12 @@ fn fetch_release(agent: &ureq::Agent, url: &str) -> Result<CheckState, &'static 
 }
 
 fn check_for_update() -> CheckState {
+    check_for_update_with_token(None)
+}
+
+fn check_for_update_with_token(token: Option<&str>) -> CheckState {
     let agent = build_update_agent(CHECK_TIMEOUT);
-    match fetch_release(&agent, API_URL) {
+    match fetch_release(&agent, API_URL, token) {
         Ok(state) => state,
         Err(message) => CheckState::Error(message.to_string()),
     }
@@ -465,14 +475,21 @@ mod tests {
             eprintln!("skipping live HTTPS update check; set QUACKTAIL_LIVE_UPDATE_TEST=1 to run");
             return;
         }
-        let state = check_for_update();
-        assert!(
-            matches!(
-                state,
-                CheckState::UpToDate | CheckState::UpdateAvailable { .. }
-            ),
-            "live update check failed: {state:?}"
-        );
+        let token = std::env::var("GITHUB_TOKEN")
+            .ok()
+            .filter(|token| !token.is_empty());
+        let mut last = None;
+        for attempt in 0..3 {
+            if attempt > 0 {
+                thread::sleep(Duration::from_secs(2));
+            }
+            let state = check_for_update_with_token(token.as_deref());
+            match state {
+                CheckState::UpToDate | CheckState::UpdateAvailable { .. } => return,
+                other => last = Some(other),
+            }
+        }
+        panic!("live update check failed: {last:?}");
     }
 
     #[test]
@@ -524,7 +541,7 @@ mod tests {
         let url = format!("http://{addr}/latest");
         let (tx, rx) = mpsc::channel();
         let worker = thread::spawn(move || {
-            let result = fetch_release(&agent, &url);
+            let result = fetch_release(&agent, &url, None);
             let _ = tx.send(result);
         });
 
