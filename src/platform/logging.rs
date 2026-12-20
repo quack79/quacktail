@@ -6,6 +6,7 @@
 //! the logs directory cannot be determined or written, calls become no-ops and
 //! never panic or recurse. Log files older than 14 days are pruned.
 
+use std::cell::Cell;
 use std::fs;
 use std::io::{self, Write};
 use std::panic::PanicHookInfo;
@@ -34,6 +35,29 @@ const MAX_LOG_AGE: Duration = Duration::from_secs(14 * 24 * 60 * 60);
 static APPEND_LOCK: Mutex<()> = Mutex::new(());
 /// Prevents a panic inside the panic hook from recursing.
 static PANIC_HOOK_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    /// Set on threads whose panic is caught and handled by the worker itself.
+    static PANIC_HOOK_SUPPRESSED: Cell<bool> = const { Cell::new(false) };
+}
+
+struct PanicHookSuppression(bool);
+
+impl Drop for PanicHookSuppression {
+    fn drop(&mut self) {
+        PANIC_HOOK_SUPPRESSED.with(|suppressed| suppressed.set(self.0));
+    }
+}
+
+/// Runs `f` with the process panic hook suppressed on the current thread.
+///
+/// Background workers that catch panics themselves use this so a contained
+/// panic can be logged as a warning instead of a fatal crash report and dialog.
+pub fn suppress_panic_hook_while<T>(f: impl FnOnce() -> T) -> T {
+    let previous = PANIC_HOOK_SUPPRESSED.with(|suppressed| suppressed.replace(true));
+    let _guard = PanicHookSuppression(previous);
+    f()
+}
 
 fn lock_appends() -> MutexGuard<'static, ()> {
     APPEND_LOCK
@@ -338,6 +362,9 @@ pub fn install_panic_hook() {
     INSTALLED.call_once(|| {
         let previous = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
+            if PANIC_HOOK_SUPPRESSED.with(Cell::get) {
+                return;
+            }
             if PANIC_HOOK_ACTIVE.swap(true, Ordering::SeqCst) {
                 return;
             }

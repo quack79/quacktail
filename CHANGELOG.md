@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.0.1 — 2026-12-20
+
+### Fixed
+
+- Fixed a crash in the update check on startup.
+
 ## v1.0.0 — 2026-12-18
 
 QuackTail v1.0 is a full rewrite in Rust (egui/eframe), replacing the C#

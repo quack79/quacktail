@@ -68,6 +68,8 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
 
       - name: Test
+        env:
+          QUACKTAIL_LIVE_UPDATE_TEST: "1"
         run: cargo test
 
       - name: Build Windows release

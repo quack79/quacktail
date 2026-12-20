@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.svg" alt="QuackTail logo" width="128" height="128">
+</p>
+
 # QuackTail
 
 [![CI](https://github.com/quack79/quacktail/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/quack79/quacktail/actions/workflows/ci.yml)

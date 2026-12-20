@@ -5,14 +5,18 @@
 //! blocks. Shared state lives in a process-wide mutex; a generation counter
 //! makes sure an older worker cannot overwrite the result of a newer check.
 
+use std::any::Any;
 use std::cmp::Ordering;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::thread;
 use std::time::Duration;
 
 use eframe::egui;
+use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
 use crate::actions::{Action, ActionId, ActionRegistry, Menu, MenuPlacement};
+use crate::platform::logging;
 
 const API_URL: &str = "https://api.github.com/repos/quack79/quacktail/releases/latest";
 const RELEASES_URL: &str = "https://github.com/quack79/quacktail/releases";
@@ -108,7 +112,7 @@ fn start_check(ctx: egui::Context) {
     let spawn_result = thread::Builder::new()
         .name(WORKER_THREAD_NAME.to_string())
         .spawn(move || {
-            let result = check_for_update();
+            let result = run_update_check();
             let accepted = finish_check(&mut lock_shared(), generation, result);
             if accepted {
                 worker_ctx.request_repaint();
@@ -175,8 +179,15 @@ pub(crate) fn window(ctx: &egui::Context) {
 }
 
 fn build_update_agent(timeout: Duration) -> ureq::Agent {
+    // ureq defaults to Rustls even when only native-tls is compiled in; pick
+    // native-tls explicitly and validate certificates with the OS trust store.
+    let tls = TlsConfig::builder()
+        .provider(TlsProvider::NativeTls)
+        .root_certs(RootCerts::PlatformVerifier)
+        .build();
     let config = ureq::Agent::config_builder()
         .timeout_global(Some(timeout))
+        .tls_config(tls)
         .build();
     ureq::Agent::new_with_config(config)
 }
@@ -200,6 +211,50 @@ fn check_for_update() -> CheckState {
     match fetch_release(&agent, API_URL) {
         Ok(state) => state,
         Err(message) => CheckState::Error(message.to_string()),
+    }
+}
+
+/// Runs the update check worker body with panics contained: a panic is logged
+/// as a warning instead of triggering the process crash hook and dialog, and
+/// the check still finishes with a normal error state.
+fn run_update_check() -> CheckState {
+    contain_panics(check_for_update)
+}
+
+fn contain_panics<F>(run: F) -> CheckState
+where
+    F: FnOnce() -> CheckState,
+{
+    let result = catch_unwind(AssertUnwindSafe(|| logging::suppress_panic_hook_while(run)));
+    match result {
+        Ok(state) => {
+            match &state {
+                CheckState::UpToDate => logging::info("update check: up to date"),
+                CheckState::UpdateAvailable { version, .. } => {
+                    logging::info(&format!("update check: version {version} is available"));
+                }
+                CheckState::Error(message) => {
+                    logging::warn(&format!("update check failed: {message}"));
+                }
+                CheckState::Checking => {}
+            }
+            state
+        }
+        Err(payload) => {
+            let message = panic_payload_message(payload.as_ref());
+            logging::warn(&format!("update check panicked: {message}"));
+            CheckState::Error(MSG_NETWORK_ERROR.to_string())
+        }
+    }
+}
+
+fn panic_payload_message(payload: &(dyn Any + Send)) -> String {
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        (*text).to_owned()
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text.clone()
+    } else {
+        "unknown panic payload".to_owned()
     }
 }
 
@@ -392,6 +447,38 @@ mod tests {
     fn update_agent_enforces_a_global_deadline() {
         let agent = build_update_agent(CHECK_TIMEOUT);
         assert_eq!(agent.config().timeouts().global, Some(CHECK_TIMEOUT));
+    }
+
+    #[test]
+    fn update_agent_uses_native_tls_with_platform_roots() {
+        let agent = build_update_agent(CHECK_TIMEOUT);
+        let tls = agent.config().tls_config();
+        assert_eq!(tls.provider(), TlsProvider::NativeTls);
+        assert!(matches!(tls.root_certs(), RootCerts::PlatformVerifier));
+    }
+
+    #[test]
+    fn live_update_check_over_https() {
+        let run_live = std::env::var_os("CI").is_some()
+            || std::env::var_os("QUACKTAIL_LIVE_UPDATE_TEST").is_some();
+        if !run_live {
+            eprintln!("skipping live HTTPS update check; set QUACKTAIL_LIVE_UPDATE_TEST=1 to run");
+            return;
+        }
+        let state = check_for_update();
+        assert!(
+            matches!(
+                state,
+                CheckState::UpToDate | CheckState::UpdateAvailable { .. }
+            ),
+            "live update check failed: {state:?}"
+        );
+    }
+
+    #[test]
+    fn panicking_update_check_is_contained() {
+        let result = contain_panics(|| panic!("boom"));
+        assert_eq!(result, CheckState::Error(MSG_NETWORK_ERROR.to_string()));
     }
 
     #[test]

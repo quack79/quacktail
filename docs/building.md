@@ -37,7 +37,7 @@ checks the tag matches `Cargo.toml` (the release workflow does this), and
 `-Exe <path>` packages an existing executable without calling cargo.
 
 ```sh
-pwsh scripts/package.ps1 -Tag v1.0.0
+pwsh scripts/package.ps1 -Tag v1.0.1
 ```
 
 ## macOS packaging
@@ -52,12 +52,12 @@ line to `dist/SHA256SUMS.txt` and verifies the zip contents. `--tag v<version>`
 fails unless the tag matches `Cargo.toml` (mirroring `scripts/package.ps1`).
 
 ```sh
-scripts/package-macos.sh --tag v1.0.0
+scripts/package-macos.sh --tag v1.0.1
 ```
 
 The macOS bundle's `Info.plist` uses `CFBundleName` QuackTail,
 `CFBundleIdentifier` `io.github.quack79.quacktail`,
-`CFBundleShortVersionString`/`CFBundleVersion` `1.0.0`, and
+`CFBundleShortVersionString`/`CFBundleVersion` `1.0.1`, and
 `NSHighResolutionCapable`, with icon `QuackTail.icns` generated from the
 `assets/icon/` PNGs by `scripts/generate-icns.sh` and committed at
 `assets/macos/QuackTail.icns`.
